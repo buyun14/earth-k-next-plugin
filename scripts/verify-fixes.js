@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * 回归验证：逐条复现审查 agent 指出的 8 个问题，确认修复生效
+ * 回归验证：逐条复现两轮审查指出的 12 个问题（8 + 4），确认修复生效
  *
  * 用法（在插件目录或任意位置执行均可）：
  *   node scripts/verify-fixes.js              跑全部用例（不含 30s 退避等待）
@@ -11,6 +11,7 @@
  * 每个用例都在独立子进程里跑（模块级单例与 process.env 需要干净状态），
  * 不启动机器人；需要后端的用例会自己起一个本地假后端。
  * 「双偷三图」会尝试连接本机 meme-generator（127.0.0.1:2233），连不上则跳过。
+ * hotswap 用例会临时改写 config/config.yaml 并在结束时恢复。
  */
 import { spawnSync } from 'node:child_process'
 import fs from 'node:fs'
@@ -126,6 +127,10 @@ const CASES = [
   { name: 'yaml', title: 'P2-7 坏 YAML 保留上一次有效配置' },
   { name: 'yaml-boot', title: 'P2-7 坏 YAML 不使模块导入失败' },
   { name: 'refresh', title: 'P3-8 #表情刷新 区分三态' },
+  { name: 'gate', title: 'P1-1 Redis 断线不回退开关（写穿 + 回灌）' },
+  { name: 'hotswap', title: 'P2-2 热切换后端时在途消息不串用目录' },
+  { name: 'reply-fallback', title: 'P2-3 引用图失效时依次尝试其余用户提供的图' },
+  { name: 'force-refresh', title: 'P2-4 强制刷新必须真正拉后端' },
 ]
 
 // ---------------------------------------------------------------- 子进程侧
@@ -732,6 +737,220 @@ async function caseRefresh(check) {
   check('后端恢复后刷新成功', last().includes('已刷新'), last())
 }
 
+async function caseGate(check) {
+  const data = new Map()
+  const healthy = {
+    get: async k => (data.has(k) ? data.get(k) : null),
+    set: async (k, v) => (data.set(k, String(v)), 'OK'),
+    del: async k => (data.delete(k), 1),
+  }
+  const broken = {
+    get: async () => {
+      throw new Error('ClientClosedError: The client is closed')
+    },
+    set: async () => {
+      throw new Error('ClientClosedError: The client is closed')
+    },
+    del: async () => {
+      throw new Error('ClientClosedError: The client is closed')
+    },
+  }
+  globalThis.redis = healthy
+
+  const { store } = await import('../lib/store.js')
+  const { setFeatureEnabled, isFeatureEnabled, clearGateCache } = await import('../lib/registry.js')
+  const gateKey = store.key('feature', 'emoticon', 'global')
+
+  // A：正常写入的全局关闭，断线后对未缓存的群仍然生效
+  await setFeatureEnabled('emoticon', 'global', false)
+  check('正常时全局关闭生效', (await isFeatureEnabled('emoticon', 'group:111')) === false)
+  globalThis.redis = broken
+  clearGateCache()
+  check(
+    '断线后未缓存的群不会回落到默认开启',
+    (await isFeatureEnabled('emoticon', 'group:222')) === false,
+    `group:222 = ${await isFeatureEnabled('emoticon', 'group:222')}`,
+  )
+  check('断线期间标记为降级', store.degraded === true, store.describe())
+
+  // B：降级期间执行的关闭，Redis 恢复后不能被旧值覆盖
+  store.reset()
+  data.clear()
+  globalThis.redis = healthy
+  await setFeatureEnabled('emoticon', 'global', true)
+  globalThis.redis = broken
+  await setFeatureEnabled('emoticon', 'global', false)
+  clearGateCache()
+  check('降级期间关闭立即生效', (await isFeatureEnabled('emoticon', 'global')) === false)
+  check('降级写入进入待回灌队列', store.pendingWrites > 0, `${store.pendingWrites} 项`)
+  globalThis.redis = healthy
+  clearGateCache()
+  check(
+    'Redis 恢复后关闭仍然生效（不被旧值覆盖）',
+    (await isFeatureEnabled('emoticon', 'global')) === false,
+    `Redis 中的值 = ${data.get(gateKey)}`,
+  )
+  check('回灌把新值写进了 Redis', data.get(gateKey) === '0', String(data.get(gateKey)))
+  check('回灌后积压清空', store.pendingWrites === 0, `${store.pendingWrites} 项`)
+
+  // C：降级期间的删除也要回灌
+  store.reset()
+  data.clear()
+  globalThis.redis = healthy
+  await store.set('ekn:probe', 'x')
+  globalThis.redis = broken
+  await store.del('ekn:probe')
+  globalThis.redis = healthy
+  await store.get('ekn:probe') // 触发回灌
+  check('降级期间的删除在恢复后同步到 Redis', data.has('ekn:probe') === false)
+}
+
+async function caseHotswap(check) {
+  const hits = { A: [], B: [] }
+  const make = (name, key, keyword) => (req, res) => {
+    const { pathname } = new URL(req.url, 'http://127.0.0.1')
+    if (pathname === '/memes/keys') return sendJson(res, 200, [key])
+    if (pathname.endsWith('/info')) {
+      return sendJson(res, 200, {
+        key,
+        keywords: [keyword],
+        params_type: { min_images: 0, max_images: 0, min_texts: 0, max_texts: 0 },
+      })
+    }
+    if (req.method === 'POST') {
+      hits[name].push(pathname)
+      res.writeHead(200, { 'Content-Type': 'image/png' })
+      return res.end(SAMPLE_PNG)
+    }
+    return sendJson(res, 404, { detail: 'not found' })
+  }
+
+  const { url: urlA } = await startServer(make('A', 'old_key', '摸头'))
+  const { url: urlB } = await startServer(make('B', 'new_key', '其它'))
+
+  const cfgFile = path.join(ROOT, 'config/config.yaml')
+  const backup = fs.existsSync(cfgFile) ? fs.readFileSync(cfgFile, 'utf8') : null
+  const write = base => fs.writeFileSync(cfgFile, `emoticon:\n  api:\n    baseUrl: "${base}/memes/"\n`, 'utf8')
+
+  try {
+    write(urlA)
+    const { config } = await import('../lib/config.js')
+    const Emoticon = (await import('../features/emoticon/index.js')).default
+    const inst = new Emoticon()
+    await inst.ensureCatalog() // 目录来自后端 A：old_key / 关键词「摸头」
+
+    // 慢 Redis：让 accept 停在「已匹配、正在读开关」之间
+    globalThis.redis = {
+      get: async () => (await sleep(400), null),
+      set: async () => 'OK',
+      del: async () => 1,
+    }
+    const replies = []
+    const e = { msg: '摸头', user_id: 1, group_id: 2, reply: async msg => (replies.push(msg), true) }
+    const pending = inst.accept(e)
+    await sleep(50)
+
+    write(urlB)
+    config.reload() // 热切换到后端 B
+    await pending
+
+    check('在途消息仍发给原后端', hits.A.some(p => p.includes('old_key')), `A=${JSON.stringify(hits.A)}`)
+    check('新后端没有收到旧目录的 key', !hits.B.some(p => p.includes('old_key')), `B=${JSON.stringify(hits.B)}`)
+    await config.close()
+  } finally {
+    if (backup === null) fs.rmSync(cfgFile, { force: true })
+    else fs.writeFileSync(cfgFile, backup, 'utf8')
+  }
+}
+
+async function caseReplyFallback(check) {
+  const { url } = await startServer((req, res) => {
+    if (['/a.png', '/b.png', '/sender.png', '/avatar.png'].includes(req.url)) {
+      res.writeHead(200, { 'Content-Type': 'image/png' })
+      return res.end(SAMPLE_PNG)
+    }
+    res.writeHead(404)
+    res.end('not found')
+  })
+
+  const { collectImages } = await import('../features/emoticon/index.js')
+  const pick = { getAvatarUrl: async () => `${url}/avatar.png` }
+  const sender = { getAvatarUrl: async () => `${url}/sender.png` }
+  const imageOpts = { timeout: 5000 }
+  const urlsOf = list => list.map(item => item.url.replace(url, ''))
+  const reply404 = async () => ({ message: [{ type: 'image', url: `${url}/reply.png` }] })
+
+  const one = await collectImages(
+    { user_id: 1, img: [`${url}/a.png`], getReply: reply404 },
+    { params: { min_images: 1, max_images: 1 }, targetId: 2, pick, imageOpts },
+  )
+  check('引用图失效时改用有效附图，而不是头像', urlsOf(one).join(',') === '/a.png', urlsOf(one).join(','))
+
+  const allBad = await collectImages(
+    { user_id: 1, img: [`${url}/missing1.png`], getReply: async () => ({ message: [{ type: 'image', url: `${url}/missing2.png` }] }) },
+    { params: { min_images: 1, max_images: 1 }, targetId: 2, pick, imageOpts },
+  )
+  check('用户提供的图全部失效才回退头像', urlsOf(allBad).join(',') === '/avatar.png', urlsOf(allBad).join(','))
+
+  const many = await collectImages(
+    { user_id: 1, img: [`${url}/a.png`, `${url}/b.png`], getReply: reply404 },
+    { params: { min_images: 1, max_images: 3 }, targetId: 2, pick, imageOpts },
+  )
+  check(
+    '跳过失效的引用图，且用过的图不重复',
+    urlsOf(many).join(',') === '/a.png,/b.png',
+    urlsOf(many).join(','),
+  )
+
+  const two = await collectImages(
+    { user_id: 1, img: [`${url}/a.png`], member: sender, getReply: reply404 },
+    { params: { min_images: 2, max_images: 2 }, targetId: 2, pick, imageOpts },
+  )
+  check(
+    '双图模板：发送者头像 + 跳过失效引用图后的附图',
+    urlsOf(two).join(',') === '/sender.png,/a.png',
+    urlsOf(two).join(','),
+  )
+
+  const optional = await collectImages(
+    { user_id: 1, img: [`${url}/a.png`], getReply: reply404 },
+    { params: { min_images: 0, max_images: 1 }, targetId: 2, pick, imageOpts },
+  )
+  check('允许 0 张的模板仍不塞头像', urlsOf(optional).join(',') === '/a.png', urlsOf(optional).join(','))
+}
+
+async function caseForceRefresh(check) {
+  const state = { healthy: true, keyHits: 0, infoHits: 0, renderHits: 0 }
+  const { url } = await startServer(memeBackendHandler(state))
+  process.env.EKN_EMOTICON_API_BASE_URL = `${url}/memes/`
+
+  // 慢 Redis：让预热的普通加载停在读缓存的途中
+  const payload = JSON.stringify({ updatedAt: Date.now(), memes: [NO_IMAGE_MEME] })
+  globalThis.redis = {
+    get: async k => (await sleep(500), k.includes('catalog') ? payload : null),
+    set: async () => 'OK',
+    del: async () => 1,
+  }
+
+  const Emoticon = (await import('../features/emoticon/index.js')).default
+  const inst = new Emoticon()
+  const replies = []
+  const e = { msg: '#表情刷新', user_id: 1, group_id: 2, reply: async msg => (replies.push(String(msg)), true) }
+  const last = () => replies.at(-1) ?? ''
+
+  inst.init() // 预热：普通加载在途，会从 Redis 命中
+  await sleep(50)
+  await inst.refresh(e) // 强制刷新：不能复用那次普通加载
+
+  check('与预热并发时强制刷新仍会请求后端', state.keyHits >= 1, `${state.keyHits} 次 /memes/keys`)
+  check('后端拉取成功才回复「已刷新」', last().includes('已刷新'), last())
+
+  state.healthy = false
+  await inst.refresh(e)
+  check('后端不可用时不再回复「已刷新」', !last().includes('已刷新'), last())
+  check('保留旧目录并说明原因', last().includes('保留旧目录'), last())
+}
+
 const RUNNERS = {
   store: caseStore,
   backoff: caseBackoff,
@@ -746,6 +965,10 @@ const RUNNERS = {
   yaml: caseYaml,
   'yaml-boot': caseYamlBoot,
   refresh: caseRefresh,
+  gate: caseGate,
+  hotswap: caseHotswap,
+  'reply-fallback': caseReplyFallback,
+  'force-refresh': caseForceRefresh,
 }
 
 async function runChild(caseName) {

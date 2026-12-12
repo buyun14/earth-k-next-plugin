@@ -80,6 +80,16 @@ config.onChange(() => {
   kickCatalog()
 })
 
+/**
+ * 取一份运行时快照：单次请求内始终用同一份目录、客户端与配置。
+ *
+ * accept / render 中间要 await（读开关、取头像、下载图片），期间若发生配置热重载，
+ * 直接读 ctx 会把「旧目录匹配出的 key」发给「新后端」，目录与渲染端就错配了。
+ */
+function snapshot() {
+  return { catalog: ctx.catalog, client: ctx.client, cfg: ctx.cfg, ignorePrefix: ctx.ignorePrefix }
+}
+
 function scopeOf(e) {
   if (e.group_id) return `group:${e.group_id}`
   if (e.user_id) return `user:${e.user_id}`
@@ -168,6 +178,9 @@ function messageImageUrls(e) {
  * 双图 / 多图模板沿用旧版语义：发送者头像在前
  * 额外槽位只用用户自己提供的图（引用 + 附图），不用头像凑数
  *
+ * 用户提供的图放进候选池逐张尝试：某张取不到（404 / 超时 / 非图片）就换下一张，
+ * 全部取不到才回退到头像；用掉的图会从池里移除，后续槽位不会重复使用。
+ *
  * @param {object} e 事件
  * @param {object} [opts]
  * @param {object} [opts.params] 后端 params_type
@@ -181,45 +194,43 @@ export async function collectImages(e, { params = {}, targetId, pick, imageOpts 
   const max = Math.max(min, Number(params.max_images || 0))
   if (max === 0) return []
 
-  const provided = [...new Set([...(await replyImageUrls(e)), ...messageImageUrls(e)].filter(Boolean))]
-
-  // 模板允许 0 张图：只提交用户自己带的图，不塞头像
-  if (min === 0) {
-    const slots = []
-    for (const url of provided.slice(0, max)) slots.push(await fetchFirstImage([url], imageOpts))
-    return slots.filter(Boolean)
-  }
-
+  const pool = [...new Set([...(await replyImageUrls(e)), ...messageImageUrls(e)].filter(Boolean))]
   const slots = []
+
+  /** 按候选顺序取一张；成功时把它从候选池里移除 */
+  const take = async candidates => {
+    const image = await fetchFirstImage(candidates, imageOpts)
+    if (image?.url) {
+      const index = pool.indexOf(image.url)
+      if (index >= 0) pool.splice(index, 1)
+    }
+    return image
+  }
 
   // 双图 / 多图：发送者头像在前
   if (min >= 2) {
     slots.push(
-      await fetchFirstImage(
-        [
-          await safeUrl(() => e.member?.getAvatarUrl?.()),
-          await safeUrl(() => e.friend?.getAvatarUrl?.()),
-          e.user_id ? qlogo(e.user_id) : null,
-        ],
-        imageOpts,
-      ),
+      await take([
+        await safeUrl(() => e.member?.getAvatarUrl?.()),
+        await safeUrl(() => e.friend?.getAvatarUrl?.()),
+        e.user_id ? qlogo(e.user_id) : null,
+      ]),
     )
   }
 
-  // 目标槽：用户提供的第一张图优先，否则用目标头像
-  if (slots.length < max) {
+  // 目标槽：先把用户提供的图按顺序试完，再回退到目标头像
+  if (min >= 1 && slots.length < max) {
     slots.push(
-      await fetchFirstImage(
-        [provided[0], await safeUrl(() => pick?.getAvatarUrl?.()), targetId ? qlogo(targetId) : null],
-        imageOpts,
-      ),
+      await take([...pool, await safeUrl(() => pick?.getAvatarUrl?.()), targetId ? qlogo(targetId) : null]),
     )
   }
 
-  // 额外槽位：只用用户提供的图
-  for (const url of provided.slice(1)) {
-    if (slots.length >= max) break
-    slots.push(await fetchFirstImage([url], imageOpts))
+  // 额外槽位：只用用户提供的图，不拿头像凑数
+  while (slots.length < max && pool.length) {
+    const before = pool.length
+    const image = await take([...pool])
+    if (image) slots.push(image)
+    if (pool.length === before) break // 剩下的候选都取不到，停止
   }
 
   return slots.filter(Boolean)
@@ -229,8 +240,7 @@ export async function collectImages(e, { params = {}, targetId, pick, imageOpts 
  * 目录为空（退避重试）或已过期（后台刷新）时触发一次拉取。
  * 不阻塞当前消息：命中关键词时仍用内存里的旧目录渲染。
  */
-function kickCatalog() {
-  const catalog = ctx.catalog
+function kickCatalog(catalog = ctx.catalog) {
   const retry = ctx.retry
   if (!catalog) return
   if (catalog.size && catalog.fresh) return
@@ -305,20 +315,21 @@ export default class Emoticon extends plugin {
   async accept(e) {
     try {
       if (!e.msg) return false
-      const match = ctx.cfg.match ?? {}
-      if (ctx.ignorePrefix.some(prefix => e.msg.startsWith(prefix))) return false
+      const snap = snapshot()
+      const match = snap.cfg.match ?? {}
+      if (snap.ignorePrefix.some(prefix => e.msg.startsWith(prefix))) return false
       if (e.isPrivate && match.allowPrivate === false) return false
 
       // 目录为空（退避重试）或已过期（后台刷新）时尝试拉取，不阻塞本次匹配
-      kickCatalog()
+      kickCatalog(snap.catalog)
 
       // 先做纯内存匹配：不命中就不碰存储，存储故障也不会影响其它插件
-      const hit = ctx.catalog?.match(e.msg)
+      const hit = snap.catalog?.match(e.msg)
       if (!hit) return false
 
       if (!(await isFeatureEnabled('emoticon', scopeOf(e)))) return false
-      if (!hitCooldown(e, ctx.cfg.limit ?? {})) return false
-      return await this.render(e, hit)
+      if (!hitCooldown(e, snap.cfg.limit ?? {})) return false
+      return await this.render(e, hit, snap)
     } catch (err) {
       // 云崽的 accept 循环没有 try/catch，抛错会中断后续插件的消息处理
       log.warn('表情消息处理出错，已跳过', err)
@@ -326,13 +337,13 @@ export default class Emoticon extends plugin {
     }
   }
 
-  async render(e, { meme, keyword }) {
-    const limit = ctx.cfg.limit ?? {}
+  async render(e, { meme, keyword }, snap = snapshot()) {
+    const limit = snap.cfg.limit ?? {}
     const params = meme.params_type ?? {}
 
     const tokens = e.msg.trim().split(/\s+/)
     const firstRest = tokens[0].slice(keyword.length)
-    if (ctx.cfg.match?.strictFirstToken !== false && firstRest && !/^[\x00-\x7e]+$/.test(firstRest)) return
+    if (snap.cfg.match?.strictFirstToken !== false && firstRest && !/^[\x00-\x7e]+$/.test(firstRest)) return
 
     if (Number(limit.maxConcurrent || 0) > 0 && ctx.inflight >= Number(limit.maxConcurrent)) {
       return e.reply('表情渲染中，请稍后再试~', true)
@@ -352,7 +363,7 @@ export default class Emoticon extends plugin {
       const info = (await pick?.getInfo?.().catch?.(() => null)) || pick?.info || pick
       const name = info?.card || info?.nickname || String(targetId)
 
-      const imageOpts = { timeout: ctx.client.timeout, maxBytes: Number(limit.maxImageBytes || 0) || undefined }
+      const imageOpts = { timeout: snap.client.timeout, maxBytes: Number(limit.maxImageBytes || 0) || undefined }
       const images = await collectImages(e, { params, targetId, pick, imageOpts })
 
       const min = Math.max(0, Number(params.min_images || 0))
@@ -369,7 +380,7 @@ export default class Emoticon extends plugin {
       const argsToken = Number(params.min_texts || 0) === 0 ? texts[0] ?? '' : ''
       const args = buildArgs(meme, { token: argsToken, userInfos: [{ name, gender: 'unknown' }] })
 
-      const buffer = await ctx.client.render(meme.key, {
+      const buffer = await snap.client.render(meme.key, {
         images,
         texts: sendTexts,
         args,
@@ -385,9 +396,9 @@ export default class Emoticon extends plugin {
   }
 
   /** 命令入口用：始终走一次 ensure（过期就刷新，失败就沿用旧目录） */
-  async ensureCatalog() {
-    await ctx.catalog.ensure()
-    return ctx.catalog
+  async ensureCatalog(snap = snapshot()) {
+    await snap.catalog.ensure()
+    return snap.catalog
   }
 
   async enable(e) {
@@ -416,8 +427,9 @@ export default class Emoticon extends plugin {
   }
 
   async list(e) {
+    const snap = snapshot()
     const term = e.msg.replace(/^#?表情列表/, '').trim()
-    const catalog = await this.ensureCatalog()
+    const catalog = await this.ensureCatalog(snap)
     if (!catalog.size) {
       return e.reply(`表情目录不可用：${catalog.last.error?.message || '请确认表情服务已启动'}`, true)
     }
@@ -427,13 +439,13 @@ export default class Emoticon extends plugin {
       keys = catalog.filterKeys(term)
       if (!keys.length) return e.reply(`没有找到与「${term}」相关的表情`)
     } else {
-      const max = Number(ctx.cfg.list?.maxItems || 0)
+      const max = Number(snap.cfg.list?.maxItems || 0)
       keys = max > 0 ? [...catalog.memes.keys()].slice(0, max) : undefined
     }
 
     try {
-      const buffer = await ctx.client.renderList(keys, {
-        maxBytes: Number(ctx.cfg.limit?.maxResultBytes || 0) || undefined,
+      const buffer = await snap.client.renderList(keys, {
+        maxBytes: Number(snap.cfg.limit?.maxResultBytes || 0) || undefined,
       })
       return e.reply(toImage(buffer))
     } catch (err) {
@@ -443,12 +455,13 @@ export default class Emoticon extends plugin {
   }
 
   async search(e) {
+    const snap = snapshot()
     const term = e.msg.replace(/^#?表情搜索\s+/, '').trim()
-    const catalog = await this.ensureCatalog()
+    const catalog = await this.ensureCatalog(snap)
     if (!catalog.size) {
       return e.reply(`表情目录不可用：${catalog.last.error?.message || '请确认表情服务已启动'}`, true)
     }
-    const found = catalog.search(term, Number(ctx.cfg.list?.searchLimit || 20))
+    const found = catalog.search(term, Number(snap.cfg.list?.searchLimit || 20))
     if (!found.length) return e.reply(`没有找到与「${term}」相关的表情`)
 
     const lines = found.map(meme => {
@@ -460,13 +473,14 @@ export default class Emoticon extends plugin {
   }
 
   async status(e) {
+    const snap = snapshot()
     const scope = scopeOf(e)
     const enabled = await isFeatureEnabled('emoticon', scope)
-    const catalog = ctx.catalog
+    const catalog = snap.catalog
 
     let version
     try {
-      version = await ctx.client.version()
+      version = await snap.client.version()
     } catch (err) {
       version = `不可用（${err.message}）`
     }
@@ -489,10 +503,14 @@ export default class Emoticon extends plugin {
 
   /** 强制重拉目录：区分「刷新成功 / 保留旧目录 / 目录不可用」 */
   async refresh(e) {
-    const catalog = ctx.catalog
+    const snap = snapshot()
+    const catalog = snap.catalog
     await catalog.ensure({ force: true })
 
-    if (catalog.last.ok) {
+    // 只有真正完成了一次后端拉取（source=remote）才算刷新成功，
+    // 不能因为复用了在途的普通加载、命中 Redis 缓存就回复「已刷新」
+    const pulled = catalog.last.ok && catalog.last.source === 'remote'
+    if (pulled) {
       ctx.retry.delay = RETRY_BASE_MS
       ctx.retry.at = 0
       return e.reply(`表情目录已刷新：${catalog.size} 个表情 / ${catalog.keywordCount} 个关键词`)
@@ -500,7 +518,7 @@ export default class Emoticon extends plugin {
 
     ctx.retry.delay = RETRY_BASE_MS
     ctx.retry.at = Date.now() + RETRY_BASE_MS
-    const reason = catalog.last.error?.message || '未知错误'
+    const reason = catalog.last.error?.message || '未完成后端拉取'
     if (catalog.size) {
       return e.reply(`表情目录刷新失败，已保留旧目录（${catalog.size} 个表情）：${reason}`, true)
     }

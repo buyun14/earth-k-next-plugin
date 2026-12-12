@@ -52,6 +52,8 @@ export class Catalog {
     this.updatedAt = 0
     this.source = 'empty'
     this.loading = null
+    /** 当前在途的加载是否为强制刷新 */
+    this.loadingForced = false
     /** 最近一次 ensure() 的结果：{ ok, source, error, at } */
     this.last = { ok: false, source: 'empty', error: null, at: 0 }
   }
@@ -72,12 +74,42 @@ export class Catalog {
   /** 确保目录可用：内存新鲜 → 直接返回；否则走 Redis 缓存或后端 */
   async ensure({ force = false } = {}) {
     if (!force && this.fresh) return this
-    if (!this.loading) {
-      this.loading = this.#load(force).finally(() => {
-        this.loading = null
-      })
+
+    if (force) {
+      // 强制刷新必须真正拉一次后端：不能复用正在进行的普通加载，
+      // 那次加载可能从 Redis 命中就返回，导致「已刷新」但后端一次请求都没发。
+      const inflight = this.loading
+      if (inflight && !this.loadingForced) {
+        try {
+          await inflight
+        } catch {
+          /* 普通加载失败不影响接下来的强制拉取 */
+        }
+      }
+      if (this.loading && this.loadingForced) return await this.loading
+      return await this.#start(true)
     }
+
+    if (!this.loading) return await this.#start(false)
     return await this.loading
+  }
+
+  #start(force) {
+    const promise = this.#load(force)
+    this.loading = promise
+    this.loadingForced = force
+    promise
+      .finally(() => {
+        // 用引用比对清理，避免并发时把后来者的 loading 置空
+        if (this.loading === promise) {
+          this.loading = null
+          this.loadingForced = false
+        }
+      })
+      .catch(() => {
+        /* #load 自身已吞掉异常，这里只是防止 finally 链产生未处理拒绝 */
+      })
+    return promise
   }
 
   async #load(force) {
