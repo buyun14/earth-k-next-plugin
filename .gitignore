@@ -1,0 +1,10 @@
+# 依赖
+node_modules/
+
+# 用户配置（可能含内网地址等环境信息，不入库）
+config/config.yaml
+
+# 备份与临时文件
+*.bak
+*.bak-*
+*~

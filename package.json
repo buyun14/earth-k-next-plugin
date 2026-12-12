@@ -1,0 +1,9 @@
+{
+  "name": "earth-k-next",
+  "version": "0.1.0",
+  "description": "土块插件重构版：按需加载的功能底座",
+  "type": "module",
+  "main": "index.js",
+  "license": "MIT",
+  "private": true
+}
