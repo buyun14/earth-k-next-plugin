@@ -14,6 +14,7 @@
  * 用户配置只在临时插件副本内读写。--offline 跳过真实 meme-generator 校验。
  */
 import { spawnSync } from 'node:child_process'
+import { once } from 'node:events'
 import fs from 'node:fs'
 import http from 'node:http'
 import path from 'node:path'
@@ -129,6 +130,7 @@ const CASES = [
   { name: 'catalog', title: 'P2-6 目录缓存按后端指纹隔离 + 失败可恢复' },
   { name: 'yaml', title: 'P2-7 坏 YAML 保留上一次有效配置' },
   { name: 'yaml-boot', title: 'P2-7 坏 YAML 不使模块导入失败' },
+  { name: 'guoba', title: '锅巴表单字段、配置保存与热重载' },
   { name: 'refresh', title: 'P3-8 #表情刷新 区分三态' },
   { name: 'gate', title: 'P1-1 Redis 断线不回退开关（写穿 + 回灌）' },
   { name: 'hotswap', title: 'P2-2 热切换后端时在途消息不串用目录' },
@@ -713,6 +715,78 @@ async function caseYamlBoot(check) {
   await config.close()
 }
 
+async function caseGuoba(check) {
+  const file = path.join(ROOT, 'config/config.yaml')
+  const original = fs.existsSync(file) ? fs.readFileSync(file) : null
+  const originalMode = original === null ? null : fs.statSync(file).mode & 0o777
+  const fixture = [
+    '# 保留用户注释',
+    'music:',
+    '  netease:',
+    '    cookie: guoba-test-secret',
+    'features:',
+    '  piano:',
+    '    groups:',
+    '      "500": { enable: false }',
+    'piano:',
+    '  minBpm: 60',
+    '  maxBpm: 240',
+    '  defaultBpm: 110 # 保留速度注释',
+    'marry:',
+    '  listMax: 7',
+    '',
+  ].join('\n')
+  fs.writeFileSync(file, fixture)
+  fs.chmodSync(file, 0o600)
+  process.env.EKN_FEATURES_EMOJIMIX_ENABLE = 'false'
+
+  const { config } = await import('../lib/config.js')
+  await config.close()
+  config.watch()
+
+  try {
+    await once(config.watcher, 'ready')
+    const { supportGuoba } = await import('../guoba.support.js')
+    const { pluginInfo, configInfo } = supportGuoba()
+    const { schemas, getConfigData, setConfigData } = configInfo
+    const Result = { ok: (_data, message) => ({ ok: true, message }), error: message => ({ ok: false, message }) }
+    const save = data => setConfigData(data, { Result })
+    const visible = getConfigData()
+    const schema = field => schemas.find(item => item.field === field)
+    check('锅巴发现名与安装名一致，表单包含 8 个可读取字段', pluginInfo.name === 'earth-k-next-plugin' && schemas.filter(item => item.field).length === 8)
+    check('表单读取有效值并排除敏感配置', visible.piano.defaultBpm === 110 && visible.marry.listImage === true && !JSON.stringify(visible).includes('guoba-test-secret') && !visible.music)
+    check('环境变量接管的开关置灰并显示实际值', schema('features.emojimix.enable').componentProps.disabled && visible.features.emojimix.enable === false)
+    check('表单使用当前 BPM 范围', schema('piano.defaultBpm').componentProps.min === 60 && schema('piano.defaultBpm').componentProps.max === 240)
+
+    const unchanged = save({ 'piano.defaultBpm': 110, 'features.emojimix.enable': false })
+    check('原样提交不重写配置', unchanged.ok && fs.readFileSync(file, 'utf8') === fixture)
+    const invalid = [
+      save({ 'piano.defaultBpm': 111, 'music.netease.cookie': 'other' }),
+      save({ 'piano.defaultBpm': 59 }),
+      save({ 'marry.listImage': 'false' }),
+      save({ 'features.emojimix.enable': true }),
+    ]
+    check('拒绝未开放字段、错误类型、越界 BPM 和环境变量覆盖', invalid.every(item => !item.ok) && fs.readFileSync(file, 'utf8') === fixture)
+
+    const reloaded = new Promise(resolve => config.onChange(data => resolve(data)))
+    const saved = save({ 'piano.defaultBpm': 160, 'features.piano.enable': false, 'marry.listImage': false })
+    const written = fs.readFileSync(file, 'utf8')
+    check('保存保留配置注释、私密值、群规则和文件权限', saved.ok && written.includes('# 保留用户注释') && written.includes('# 保留速度注释') && written.includes('guoba-test-secret') && written.includes('"500"') && (fs.statSync(file).mode & 0o777) === 0o600)
+    const data = await Promise.race([reloaded, sleep(6500)])
+    check('原子写入触发热重载且其他配置保留', data?.piano.defaultBpm === 160 && data.features.piano.enable === false && data.features.piano.groups['500'].enable === false && data.marry.listImage === false && data.marry.listMax === 7)
+
+    fs.writeFileSync(file, BAD_YAML)
+    check('损坏的 YAML 不会被表单覆盖', !save({ 'piano.defaultBpm': 180 }).ok && fs.readFileSync(file, 'utf8') === BAD_YAML)
+  } finally {
+    await config.close()
+    if (original === null) fs.rmSync(file, { force: true })
+    else {
+      fs.writeFileSync(file, original)
+      fs.chmodSync(file, originalMode)
+    }
+  }
+}
+
 async function caseRefresh(check) {
   const state = { healthy: false, keyHits: 0, infoHits: 0, renderHits: 0 }
   const { url } = await startServer(memeBackendHandler(state))
@@ -972,6 +1046,7 @@ const RUNNERS = {
   catalog: caseCatalog,
   yaml: caseYaml,
   'yaml-boot': caseYamlBoot,
+  guoba: caseGuoba,
   refresh: caseRefresh,
   gate: caseGate,
   hotswap: caseHotswap,

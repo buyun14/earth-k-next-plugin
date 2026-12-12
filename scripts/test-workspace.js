@@ -16,7 +16,8 @@ export function isolateTestRun(scriptUrl) {
   let status = 1
   try {
     fs.mkdirSync(path.join(plugin, 'config'), { recursive: true })
-    for (const entry of ['index.js', 'package.json', 'features', 'lib', 'resources', 'scripts', 'config/default_config.yaml']) {
+    const entries = ['index.js', 'guoba.support.js', 'package.json', 'features', 'lib', 'resources', 'scripts', 'config/default_config.yaml']
+    for (const entry of entries) {
       fs.cpSync(path.join(source, entry), path.join(plugin, entry), { recursive: true })
     }
     fs.symlinkSync(path.join(host, 'lib'), path.join(workspace, 'lib'), 'junction')

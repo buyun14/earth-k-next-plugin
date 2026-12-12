@@ -20,6 +20,8 @@ git clone https://github.com/buyun14/earth-k-next-plugin.git plugins/earth-k-nex
 
 首次启动会创建 `config/config.yaml`。按需覆盖 [默认配置](config/default_config.yaml)，例如在 `features.piano.enable` 关闭弹琴。表情包需要配置 meme-generator，弹琴需要 FFmpeg，群对象列表在截图后端不可用时发送文本。网易云播放需要配置 `EKN_MUSIC_NETEASE_COOKIE`。
 
+安装了锅巴时，可在「土块 Next」的插件配置中修改功能开关、默认弹琴 BPM 和群对象列表出图开关。环境变量接管的选项会置灰。启动时关闭的功能，开启后需要重启云崽。
+
 ## 测试
 
 在插件目录运行。
