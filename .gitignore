@@ -8,3 +8,6 @@ config/config.yaml
 *.bak
 *.bak-*
 *~
+
+# 核心渲染器写出的临时 HTML（temp/html/<模板名>/）与冒烟产物
+temp/

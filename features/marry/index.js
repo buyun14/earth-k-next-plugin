@@ -13,6 +13,8 @@
  *   - 配对按群隔离并持久化到 Redis（不可用时退回内存），重启不丢、不跨群串
  *   - 开关走注册表的 isFeatureEnabled，配置关闭后命令一律不响应
  *   - 头像用底座 fetchFirstImage 下载成 buffer 再发，下载失败就只发文字
+ *   - #群对象列表 默认渲染成图片（核心 puppeteer + 自带样式模板，不带字体文件），
+ *     渲染后端不可用 / 超时 / 配置关闭时退回文本
  *   - 旧版把配对放模块级数组、跨群共用、还往 resources 写调试文件，这里都没有
  */
 import plugin from '../../lib/plugin.js'
@@ -22,6 +24,7 @@ import { isFeatureEnabled, clearGateCache } from '../../lib/registry.js'
 import { fetchFirstImage } from '../../lib/http.js'
 import { listMembers, memberName } from './members.js'
 import { pairs as pairStore } from './pairs.js'
+import { renderListImage } from './list-image.js'
 
 const log = logger.child('marry')
 
@@ -305,12 +308,34 @@ export default class Marry extends plugin {
 
     const max = Number(ctx.cfg.listMax || 0)
     const shown = max > 0 ? list.slice(0, max) : list
-    const lines = shown.map((pair, index) => {
-      const man = fresh(pair.man.uin) ?? pair.man.name
-      const woman = fresh(pair.woman.uin) ?? pair.woman.name
-      return `${index + 1}. ${man}(${pair.man.uin}) ❤ ${woman}(${pair.woman.uin})`
-    })
-    if (list.length > shown.length) lines.push(`…… 还有 ${list.length - shown.length} 对`)
+    const more = list.length - shown.length
+    const rows = shown.map(pair => ({
+      man: { uin: pair.man.uin, name: fresh(pair.man.uin) ?? pair.man.name },
+      woman: { uin: pair.woman.uin, name: fresh(pair.woman.uin) ?? pair.woman.name },
+    }))
+
+    // 默认发图片（和旧版一致）；渲染后端不可用、超时或被关掉时退回文本
+    if (ctx.cfg.listImage !== false) {
+      const img = await renderListImage({
+        rows,
+        total: list.length,
+        more,
+        width: Number(ctx.cfg.listImageWidth || 720),
+        timeout: Number(ctx.cfg.listImageTimeout || 0),
+        avatarTimeout: Number(ctx.cfg.avatarTimeout || 5000),
+        avatarMaxBytes: Number(ctx.cfg.avatarMaxBytes || 0) || undefined,
+      }).catch(err => {
+        log.warn('群对象列表图片渲染失败，改发文本', err)
+        return null
+      })
+      if (img) return e.reply(toImage(img))
+    }
+
+    const lines = rows.map(
+      (row, index) =>
+        `${index + 1}. ${row.man.name}(${row.man.uin}) ❤ ${row.woman.name}(${row.woman.uin})`,
+    )
+    if (more > 0) lines.push(`…… 还有 ${more} 对`)
     return e.reply([`本群对象列表（共 ${list.length} 对）：`, ...lines].join('\n'))
   }
 }

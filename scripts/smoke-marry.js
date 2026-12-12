@@ -10,8 +10,13 @@
  * 随机率通过环境变量固定（失败率 0、抢成功率 100%、冷却关闭），
  * 随机抽人用 Math.random 桩固定，保证可重复；头像下载失败只影响是否带图，
  * 不影响任何断言（断言只看文字部分）。
+ *
+ * image 用例会真的拉起 Chromium 渲染一张列表图（存到 temp/smoke-marry-list.jpg 便于肉眼检查），
+ * 并验证渲染超时后退回文本；本机没有 Chromium 时只有这个用例会失败。
  */
 import { spawnSync } from 'node:child_process'
+import fs from 'node:fs'
+import os from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 
@@ -33,8 +38,17 @@ globalThis.logger = {
   info: (...a) => console.log(...a),
   warn: (...a) => console.warn(...a),
   error: (...a) => console.error(...a),
-  mark: () => {},
+  mark: (...a) => console.log(...a),
+  // 核心渲染器会用到 logger.green(...) 这类高亮函数
+  green: s => s,
+  red: s => s,
+  yellow: s => s,
+  blue: s => s,
+  cyan: s => s,
+  gray: s => s,
 }
+// 核心配置读取不到 yaml 时会调用 Bot.makeLog，渲染器链路里必须有这个全局对象
+globalThis.Bot = { makeLog: () => {} }
 globalThis.segment = {
   at: uin => ({ type: 'at', qq: String(uin) }),
   image: buffer => ({ type: 'image', file: buffer }),
@@ -121,6 +135,8 @@ async function caseMain() {
   process.env.EKN_MARRY_STEAL_RATE = '1'
   process.env.EKN_MARRY_LIMIT_USER_COOLDOWN = '0'
   process.env.EKN_MARRY_AVATAR_TIMEOUT = '1500'
+  // 主用例只看文本回复，图片渲染交给 image 用例
+  process.env.EKN_MARRY_LIST_IMAGE = '0'
 
   const { config } = await import('../lib/config.js')
   const { store } = await import('../lib/store.js')
@@ -297,13 +313,123 @@ async function caseTtl() {
   await config.close()
 }
 
+/** 冒烟的 cwd 是插件目录，读不到核心 bot.yaml 的 chromium_path，这里给 puppeteer 指一个系统 Chromium */
+function ensureChromium() {
+  if (process.env.PUPPETEER_EXECUTABLE_PATH) return
+  for (const candidate of ['/usr/bin/chromium', '/usr/bin/chromium-browser', '/usr/bin/google-chrome']) {
+    if (fs.existsSync(candidate)) {
+      process.env.PUPPETEER_EXECUTABLE_PATH = candidate
+      return
+    }
+  }
+}
+
+/** 收掉本进程自己拉起的 Chromium，别留下孤儿进程 */
+async function closeRenderer() {
+  try {
+    const loader = (await import('../../../lib/renderer/loader.js')).default
+    const renderer = loader.getRenderer()
+    const backends = renderer === loader ? [...(loader.renderers?.values?.() ?? [])] : [renderer]
+    for (const backend of backends) {
+      if (backend?.browser && typeof backend.stop === 'function') await backend.stop(backend.browser)
+    }
+  } catch {
+    /* 没加载过渲染器就算了 */
+  }
+}
+
+/**
+ * 核心渲染器按 cwd 找 config/default_config/ 与 renderers/，给冒烟一个临时工作目录。
+ * 不能直接用机器人根目录：核心拉起 Chromium 前会 rm -rf temp/puppeteer，
+ * 那会删掉正在运行的机器人自己的浏览器目录。
+ */
+function prepareRendererCwd() {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ekn-marry-render-'))
+  fs.mkdirSync(path.join(dir, 'config', 'default_config'), { recursive: true })
+  // 目录名要和仓库里的渲染后端一致，核心 loader 靠它拼出 ../../renderers/<名字>/index.js
+  for (const name of ['puppeteer', 'shotium']) {
+    fs.mkdirSync(path.join(dir, 'renderers', name), { recursive: true })
+  }
+  process.chdir(dir)
+  return dir
+}
+
+async function caseImage() {
+  process.env.EKN_MARRY_LIMIT_USER_COOLDOWN = '0'
+  process.env.EKN_MARRY_AVATAR_TIMEOUT = '5000'
+  process.env.EKN_MARRY_LIST_IMAGE = '1'
+  process.env.EKN_MARRY_LIST_IMAGE_TIMEOUT = '60000'
+  process.env.EKN_MARRY_LIST_MAX = '2'
+  ensureChromium()
+  const workDir = prepareRendererCwd()
+
+  const { config } = await import('../lib/config.js')
+  const { pairs } = await import('../features/marry/pairs.js')
+  const Marry = (await import('../features/marry/index.js')).default
+  const inst = new Marry()
+
+  // 3 对配对、只显示 2 对：顺带覆盖「还有 N 对」，以及成员列表里查不到的人用昵称快照
+  await pairs.save(700, [
+    { man: { uin: '1001', name: '张三' }, woman: { uin: '1002', name: '李四' }, at: Date.now() },
+    { man: { uin: '1003', name: '王五' }, woman: { uin: '2001', name: '赵六' }, at: Date.now() },
+    { man: { uin: '1004', name: '孙七' }, woman: { uin: '1005', name: '周八' }, at: Date.now() },
+  ])
+
+  const e = makeE({ msg: '#群对象列表', user_id: 1001, group_id: 700 })
+  await inst.list(e)
+  const content = e.replies.at(-1)?.content
+  const parts = Array.isArray(content) ? content : [content]
+  const part = parts.find(item => item?.type === 'image')
+  const okImage = !!part && Buffer.isBuffer(part.file) && part.file.length > 1024
+  check('群对象列表渲染成图片', okImage, textOf(parts))
+  if (okImage) {
+    const outFile = path.join(ROOT, 'temp', 'smoke-marry-list.jpg')
+    fs.mkdirSync(path.dirname(outFile), { recursive: true })
+    fs.writeFileSync(outFile, part.file)
+    console.log(`    图片：${(part.file.length / 1024).toFixed(1)}KB -> ${outFile}`)
+  }
+
+  // 渲染超时：必须退回文本，而不是卡住或报错
+  process.env.EKN_MARRY_LIST_IMAGE_TIMEOUT = '1'
+  config.reload(true)
+  const after = makeE({ msg: '#群对象列表', user_id: 1001, group_id: 700 })
+  await inst.list(after)
+  check(
+    '渲染超时退回文本',
+    lastText(after).includes('共 3 对') && lastText(after).includes('还有 1 对'),
+    lastText(after),
+  )
+
+  // 头像下载失败：仍然要出图，用名字首字占位
+  process.env.EKN_MARRY_LIST_IMAGE_TIMEOUT = '60000'
+  process.env.EKN_MARRY_AVATAR_TIMEOUT = '1'
+  config.reload(true)
+  const noAvatar = makeE({ msg: '#群对象列表', user_id: 1001, group_id: 700 })
+  await inst.list(noAvatar)
+  const content2 = noAvatar.replies.at(-1)?.content
+  const parts2 = Array.isArray(content2) ? content2 : [content2]
+  const part2 = parts2.find(item => item?.type === 'image')
+  const okPlaceholder = !!part2 && Buffer.isBuffer(part2.file) && part2.file.length > 1024
+  check('头像下载失败时仍出图（首字占位）', okPlaceholder, textOf(parts2))
+  if (okPlaceholder) {
+    const outFile = path.join(ROOT, 'temp', 'smoke-marry-list-placeholder.jpg')
+    fs.writeFileSync(outFile, part2.file)
+    console.log(`    图片：${(part2.file.length / 1024).toFixed(1)}KB -> ${outFile}`)
+  }
+
+  await closeRenderer()
+  await config.close()
+  fs.rmSync(workDir, { recursive: true, force: true })
+}
+
 const CASES = [
   { name: 'main', title: '命令链路（确定性随机）' },
   { name: 'cooldown', title: '冷却按用户生效' },
   { name: 'ttl', title: '配对 TTL 到期自动失效' },
+  { name: 'image', title: '群对象列表渲染成图片（需要 Chromium）' },
 ]
 
-const RUNNERS = { main: caseMain, cooldown: caseCooldown, ttl: caseTtl }
+const RUNNERS = { main: caseMain, cooldown: caseCooldown, ttl: caseTtl, image: caseImage }
 
 async function runChild(name) {
   process.on('unhandledRejection', err => {
