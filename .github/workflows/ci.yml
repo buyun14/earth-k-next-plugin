@@ -1,0 +1,46 @@
+name: Plugin checks
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Check out TRSS-Yunzai
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: TimeRainStarSky/Yunzai
+          ref: ef914bdef7cc19fda3fbdca03ed96e0cb4e7aa14
+          path: yunzai
+          persist-credentials: false
+
+      - name: Check out the plugin
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: yunzai/plugins/earth-k-next-plugin
+          persist-credentials: false
+
+      - name: Set up Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24'
+
+      - name: Install dependencies for the local tests
+        working-directory: yunzai
+        run: |
+          deps="$RUNNER_TEMP/earth-k-test-deps"
+          npm install --prefix "$deps" --no-package-lock --ignore-scripts yaml@2.9.1 chokidar@6.0.0
+          ln -s "$PWD/lib/modules/node-fetch" "$deps/node_modules/node-fetch"
+          ln -s "$deps/node_modules" node_modules
+
+      - name: Run local tests
+        working-directory: yunzai/plugins/earth-k-next-plugin
+        run: npm test

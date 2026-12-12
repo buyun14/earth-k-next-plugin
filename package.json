@@ -1,9 +1,14 @@
 {
-  "name": "earth-k-next",
+  "name": "earth-k-next-plugin",
   "version": "0.1.0",
-  "description": "土块插件重构版：按需加载的功能底座",
+  "description": "土块 Next · 云崽的表情包、点歌和群聊小工具",
   "type": "module",
   "main": "index.js",
+  "scripts": {
+    "test": "node scripts/test.js local",
+    "test:media": "node scripts/test.js media",
+    "smoke:live": "node scripts/test.js live"
+  },
   "license": "MIT",
   "private": true
 }
