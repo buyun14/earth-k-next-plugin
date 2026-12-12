@@ -36,6 +36,20 @@ features:
     groups: {}
     #   "123456": { enable: false }
 
+  tools:
+    # 全局开关（关闭后弹琴 / 今日运势 / 表情合成全部不响应，且不会 import 该功能）
+    enable: true
+    # 群维度静态覆盖，键为群号
+    groups: {}
+    #   "123456": { enable: false }
+
+  # 小功能里的子开关：表情合成
+  # 运行时 #开启表情合成 / #关闭表情合成 写入 Redis，优先级高于这里
+  emojimix:
+    enable: true
+    groups: {}
+    #   "123456": { enable: false }
+
 # ------------------------------------------------------------
 # 表情包（meme-generator）
 # ------------------------------------------------------------
@@ -151,4 +165,61 @@ music:
     # 同一用户两次搜索 / 播放的最小间隔（秒），0 关闭
     userCooldown: 3
     # 同时进行的搜索 / 播放上限，超出时回复「正在处理上一首」
+    maxConcurrent: 2
+
+# ------------------------------------------------------------
+# 小功能：弹琴 / 今日运势 / 表情合成
+# 命令：#钢琴 <简谱>、#弹琴帮助、#今日运势、
+#       #开启表情合成 / #关闭表情合成、#全局开启表情合成 / #全局关闭表情合成
+# ------------------------------------------------------------
+tools:
+  piano:
+    # 关闭后 #钢琴 等乐器命令不响应
+    enable: true
+    # 音符音源目录，留空表示用插件自带的 resources/tanqin
+    # 换目录可用环境变量 EKN_TOOLS_PIANO_SAMPLE_DIR 覆盖
+    sampleDir: ""
+    # 合成中间文件目录，留空表示用插件目录下的 temp/piano
+    tempDir: ""
+    # ffmpeg 可执行文件名或绝对路径
+    ffmpegPath: ffmpeg
+    # 默认倍速（BPM）
+    defaultBpm: 100
+    # 允许的倍速范围
+    minBpm: 30
+    maxBpm: 300
+    # 单次最多多少个音符
+    maxNotes: 120
+    # ffmpeg 合成超时（毫秒）
+    timeout: 60000
+    # 合成结果体积上限（字节），超出时不发送；0 = 不限制
+    maxBytes: 20971520
+    # 发送后保留多久再删除（秒），留一点时间给适配器读取文件
+    keepSeconds: 60
+
+  fortune:
+    enable: true
+    # 单个接口超时（毫秒）
+    timeout: 12000
+    # 依次尝试，第一个返回完整字段的胜出；{uin} 会被替换成 QQ 号
+    endpoints:
+      - name: 土块
+        url: "http://datukuai.top:1450/jrys.php?qq={uin}"
+      - name: 凡黎
+        url: "https://api.fanlisky.cn/api/qr-fortune/get/{uin}"
+
+  emojimix:
+    enable: true
+    # 表情合成接口
+    api: "http://datukuai.top:1450/djs/API/emojimix/api.php"
+    timeout: 12000
+    # 合成结果体积上限（字节）
+    maxBytes: 10485760
+    # 私聊是否触发
+    allowPrivate: true
+
+  limit:
+    # 同一用户同一子功能两次触发的最小间隔（秒），0 关闭
+    userCooldown: 3
+    # 同时进行的渲染 / 请求上限，超出时回复「正在处理上一条」
     maxConcurrent: 2

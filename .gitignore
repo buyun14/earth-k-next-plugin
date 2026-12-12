@@ -8,3 +8,6 @@ config/config.yaml
 *.bak
 *.bak-*
 *~
+
+# 运行时产物（弹琴的合成中间文件等）
+temp/

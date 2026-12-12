@@ -10,6 +10,8 @@
  *   node scripts/smoke.js --list           渲染表情列表图
  *   node scripts/smoke.js --music [歌名]    验证点歌搜索、会话、歌单与命令链路
  *   node scripts/smoke.js --music-play [歌名] 额外校验网易云播放地址（需 EKN_MUSIC_NETEASE_COOKIE）
+ *   node scripts/smoke.js --tools           验证弹琴（真实 ffmpeg 合成）、表情匹配与命令链路
+ *   node scripts/smoke.js --tools-net       额外请求今日运势与表情合成接口
  *
  * 不启动机器人、不写 Redis（全局 redis 未注入时自动走内存兜底）。
  */
@@ -26,6 +28,9 @@ const valueOf = name => {
 const wantMusic = flag('--music') || flag('--music-play')
 // 命令级验证要连续触发同一用户的命令，冒烟时关掉用户冷却（顺带验证环境变量覆盖）
 if (wantMusic) process.env.EKN_MUSIC_LIMIT_USER_COOLDOWN ??= '0'
+
+const wantTools = flag('--tools') || flag('--tools-net')
+if (wantTools) process.env.EKN_TOOLS_LIMIT_USER_COOLDOWN ??= '0'
 
 // 模拟云崽运行时全局对象
 const consoleLogger = {
@@ -563,6 +568,254 @@ if (wantMusic) {
           fail(`播放地址请求失败：${err.message}`)
         }
       }
+    }
+  }
+}
+
+if (wantTools) {
+  console.log('== 7. 小功能 ==')
+  const fs = await import('node:fs')
+  const path = await import('node:path')
+  const { execFileSync } = await import('node:child_process')
+  const { paths } = await import('../lib/config.js')
+  const { store } = await import('../lib/store.js')
+  const { setFeatureEnabled } = await import('../lib/registry.js')
+  const { ToolsError, toUserMessage } = await import('../features/tools/errors.js')
+  const { INSTRUMENTS, INSTRUMENT_NAMES, parseScore, resolveNotes, prepareOutput, renderScore } =
+    await import('../features/tools/piano.js')
+  const { matchTwoEmojis } = await import('../features/tools/emojimix.js')
+  const { normalizeFortune, fetchFortune, formatFortune } = await import('../features/tools/fortune.js')
+  const toolsModule = await import('../features/tools/index.js')
+  const Tools = toolsModule.default
+
+  const toolsCfg = config.get('tools', {})
+  const tempDir = String(toolsCfg.piano?.tempDir || '').trim() || path.join(paths.root, 'temp', 'piano')
+  const expectError = (fn, label) => {
+    try {
+      fn()
+      fail(`${label} 应当报错`)
+    } catch (err) {
+      if (err instanceof ToolsError) ok(`${label} -> ${err.message}`)
+      else fail(`${label} 抛出了非预期错误：${err.message}`)
+    }
+  }
+
+  // ---- 7.1 乐谱解析 ----
+  const basic = parseScore('1 2 3 1 1 2 3 1')
+  if (basic.bpm === 100 && basic.notes.length === 8) {
+    ok(`默认 100 BPM，8 个音符，跨度 ${Math.round(basic.totalMs)}ms`)
+  } else {
+    fail(`默认解析异常：${JSON.stringify({ bpm: basic.bpm, count: basic.notes.length })}`)
+  }
+
+  const fast = parseScore('1 2 3|200')
+  if (fast.bpm === 200 && Math.abs(fast.beatMs - 300) < 1e-9) ok('倍速 200 -> 每拍 300ms')
+  else fail('倍速解析异常')
+
+  const timed = parseScore('1_ 2__ 3___ 4')
+  const factors = timed.notes.map(note => note.factor).join(',')
+  if (factors === '0.5,0.25,0.125,1') {
+    ok(`时值系数 ${factors}，起始 ${timed.notes.map(note => Math.round(note.delayMs)).join('/')}ms`)
+  } else {
+    fail(`时值系数异常：${factors}`)
+  }
+
+  if (parseScore('1 2，3,4').notes.length === 4) ok('空格 / 半角逗号 / 全角逗号都能分隔')
+  else fail('分隔符解析异常')
+
+  expectError(() => parseScore(''), '空乐谱')
+  expectError(() => parseScore('abc'), '没有音符')
+  expectError(() => parseScore('1 2|abc'), '倍速非数字')
+  expectError(() => parseScore('1 2|5'), '倍速过小')
+  expectError(() => parseScore('1 2|999'), '倍速过大')
+  expectError(() => parseScore('1 '.repeat(200)), '音符过多')
+
+  // ---- 7.2 音源 ----
+  const available = toolsModule.availableInstruments()
+  if (available.length === INSTRUMENT_NAMES.length) ok(`${available.length} 种乐器音源齐全`)
+  else fail(`音源缺失：仅有 ${available.join('、') || '无'}`)
+
+  const sampleDir = toolsModule.currentSampleDir()
+  const pianoNotes = resolveNotes(parseScore('1 2 3'), {
+    sampleDir,
+    instrument: INSTRUMENTS['钢琴'],
+    label: '钢琴',
+  })
+  expectError(
+    () => resolveNotes(parseScore('1 ++1'), { sampleDir, instrument: INSTRUMENTS['八音盒'], label: '八音盒' }),
+    '八音盒的 ++ 音调',
+  )
+
+  // ---- 7.3 真实合成 ----
+  const outFile = prepareOutput(tempDir)
+  try {
+    const started = Date.now()
+    const { size } = await renderScore({ notes: pianoNotes, outFile, timeout: 30000 })
+    let duration = ''
+    try {
+      duration = execFileSync('ffprobe', [
+        '-v',
+        'error',
+        '-show_entries',
+        'format=duration',
+        '-of',
+        'csv=p=0',
+        outFile,
+      ])
+        .toString()
+        .trim()
+    } catch {
+      /* 没有 ffprobe 就不校验时长 */
+    }
+    if (size > 0) ok(`ffmpeg 合成 ${size} 字节${duration ? ` / ${duration}s` : ''}，用时 ${Date.now() - started}ms`)
+    else fail('合成结果为空')
+  } catch (err) {
+    fail(`合成失败：${err.message}`)
+  } finally {
+    fs.rmSync(outFile, { force: true })
+  }
+
+  try {
+    await renderScore({
+      notes: pianoNotes.slice(0, 1),
+      outFile: prepareOutput(tempDir),
+      ffmpegPath: 'ffmpeg-not-installed',
+    })
+    fail('ffmpeg 缺失时应当报错')
+  } catch (err) {
+    if (err instanceof ToolsError) ok(`ffmpeg 缺失 -> ${err.message}`)
+    else fail(`ffmpeg 缺失时抛出了非预期错误：${err.message}`)
+  }
+
+  // ---- 7.4 表情匹配 ----
+  const emojiCases = [
+    ['🥺😂', true],
+    ['  🥺😂  ', true],
+    ['👨‍👩‍👧‍👦😂', true],
+    ['🥺', false],
+    ['🥺😂😀', false],
+    ['哈哈', false],
+    ['12', false],
+    ['#钢琴1 2', false],
+  ]
+  const mismatched = emojiCases.filter(([text, expect]) => Boolean(matchTwoEmojis(text)) !== expect)
+  if (!mismatched.length) ok(`表情匹配 ${emojiCases.length} 组用例全部符合预期（含 ZWJ 序列与前后空格）`)
+  else fail(`表情匹配异常：${mismatched.map(([text]) => `「${text}」`).join('、')}`)
+
+  // ---- 7.5 运势字段与异常翻译 ----
+  const flat = normalizeFortune({ fortuneSummary: '吉', luckyStar: '★★★★', signText: 'a', unSignText: 'b' })
+  const nested = normalizeFortune({ data: { fortuneSummary: '吉', luckyStar: '★', signText: 'a', unSignText: 'b' } })
+  if (flat && nested && !normalizeFortune({ fortuneSummary: '吉' })) {
+    ok('运势字段校验：顶层 / data 两种结构都认，缺字段判失败')
+  } else {
+    fail('运势字段校验异常')
+  }
+  if (toUserMessage(new ToolsError('测试文案')) === '测试文案' && /超时/.test(toUserMessage({ kind: 'timeout' }))) {
+    ok('异常翻译为用户文案正常')
+  } else {
+    fail('异常翻译不符合预期')
+  }
+
+  // ---- 7.6 命令级：按加载器的方式匹配规则并调用插件类 ----
+  const rules = new Tools().rule.map(rule => ({ ...rule, reg: new RegExp(rule.reg) }))
+  const textOf = content =>
+    typeof content === 'string'
+      ? content
+      : content?.type === 'record'
+        ? `[record] ${content.file}`
+        : content?.type === 'image'
+          ? '[image]'
+          : JSON.stringify(content)
+
+  const replies = []
+  async function runCmd(msg, { user = 'smoke-user', group = 'smoke-group' } = {}) {
+    const rule = rules.find(item => item.reg.test(msg))
+    if (!rule) return { texts: ['<没有规则匹配>'], raw: [] }
+
+    const before = replies.length
+    const e = {
+      msg,
+      user_id: user,
+      group_id: group,
+      reply: async content => {
+        replies.push(content)
+        return true
+      },
+    }
+    await new Tools()[rule.fnc](e)
+    const raw = replies.slice(before)
+    return { texts: raw.map(textOf), raw }
+  }
+
+  const expect = async (msg, fragment, options) => {
+    const { texts } = await runCmd(msg, options)
+    const joined = texts.join(' | ')
+    if (joined.includes(fragment)) ok(`${msg} -> ${fragment}`)
+    else fail(`${msg} 期望包含「${fragment}」，实际：${joined || '<无回复>'}`)
+  }
+
+  // 回归：旧版规则带 g 标志，同一条消息第二次 test 会因 lastIndex 失效
+  const pianoRule = rules.find(item => item.fnc === 'play')
+  if (pianoRule.reg.test('#钢琴1 2 3') && pianoRule.reg.test('#钢琴1 2 3')) {
+    ok('同一条规则连续匹配两次都命中（无 g 标志状态问题）')
+  } else {
+    fail('规则匹配带状态，连续匹配失败')
+  }
+
+  await expect('#弹琴帮助', '可弹的乐器')
+  await expect('#钢琴', '请输入乐谱')
+  await expect('#钢琴1 2 3', '[record]')
+  await expect('#八音盒1 ++1', '不支持这些音调')
+  await expect('#钢琴1 2|abc', '倍速必须是正整数')
+
+  const played = await runCmd('#钢琴1 2 3 4')
+  const record = played.raw.find(item => item?.type === 'record')
+  if (record?.file && fs.existsSync(record.file)) {
+    ok(`#钢琴 生成语音文件 ${record.file.split('/').pop()}`)
+    fs.rmSync(record.file, { force: true })
+  } else {
+    fail(`#钢琴 没有生成语音文件：${played.texts.join(' | ') || '<无回复>'}`)
+  }
+
+  // accept：非表情消息必须静默且不触网
+  const silent = await new Tools().accept({
+    msg: '哈哈',
+    user_id: 'smoke-user',
+    group_id: 'smoke-group',
+    reply: async () => true,
+  })
+  if (silent === undefined) ok('非表情消息不触发 accept')
+  else fail(`非表情消息触发了 accept：${JSON.stringify(silent)}`)
+
+  // ---- 7.7 开关 ----
+  await runCmd('#开启表情合成')
+  const on = await store.get(store.key('feature', 'emojimix', 'group:smoke-group'))
+  await runCmd('#关闭表情合成')
+  const off = await store.get(store.key('feature', 'emojimix', 'group:smoke-group'))
+  if (on === '1' && off === '0') ok('#开启 / #关闭表情合成 写入群维度开关')
+  else fail(`表情合成开关异常：${on} / ${off}`)
+
+  await setFeatureEnabled('tools', 'group:smoke-group', false)
+  const gated = await runCmd('#弹琴帮助')
+  if (!gated.raw.length) ok('群维度关闭后命令不响应')
+  else fail(`群维度关闭后仍有回复：${gated.texts.join(' | ')}`)
+  await setFeatureEnabled('tools', 'group:smoke-group', true)
+
+  // ---- 7.8 联网校验（可选） ----
+  if (flag('--tools-net')) {
+    try {
+      const data = await fetchFortune('123456', toolsCfg.fortune)
+      ok(`今日运势可用（来源 ${data.source}）：${formatFortune(data).split('\n')[0]}`)
+    } catch (err) {
+      fail(`今日运势不可用：${err.message}`)
+    }
+    try {
+      const { fetchEmojiMix } = await import('../features/tools/emojimix.js')
+      const result = await fetchEmojiMix(['🥺', '😂'], toolsCfg.emojimix)
+      if (result.unsupported) fail(`表情合成接口返回不支持：${result.reason}`)
+      else ok(`表情合成返回 ${result.buffer.length} 字节 ${result.contentType}`)
+    } catch (err) {
+      fail(`表情合成不可用：${err.message}`)
     }
   }
 }
