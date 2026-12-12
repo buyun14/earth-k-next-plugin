@@ -117,8 +117,8 @@ music:
     # 单次请求超时（毫秒）
     timeout: 15000
     # 网易云 MUSIC_U cookie，留空时只能搜索、不能播放。
-    # 不要写在这里：用环境变量 EKN_MUSIC_NETEASE_COOKIE，
-    # 或主人发送 #填写网易ck <cookie>（只存 Redis，不落配置文件）
+    # 只建议用环境变量 EKN_MUSIC_NETEASE_COOKIE 传入（重启生效）。
+    # 不要在聊天里发送：云崽会在鉴权前把消息正文写进日志，#填写网易ck 已因此取消
     cookie: ""
 
   qq:

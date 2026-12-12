@@ -4,21 +4,21 @@
  * 命令：
  *   #点歌 [网易云|qq] <歌名>     搜索并列出结果（默认音源见配置）
  *   #听 <序号>                   播放最近一次 #点歌 的第 N 首
- *   #播放 <歌名>                 直接播放搜到的第一首可播歌曲（#网易播放 为兼容别名）
+ *   #播放 <歌名>                 直接播放搜到的第一首可播歌曲（#网易播放 强制网易云）
  *   #我的歌单                    查看自己的歌单
  *   #新增歌单 <歌名> / #去除歌单 <序号>
  *   #顺序播放 / #下一首 / #上一首 / #播歌单 <序号>
- *   #填写网易ck <cookie>         主人设置网易云 cookie（存 Redis，不落配置文件）
  *
  * 设计要点：
  *   - 搜索结果按用户存入会话（Redis），#听<序号> 不会串到别人的搜索结果
  *   - 音源可插拔：网易云（搜索 + 播放）、QQ（仅搜索，播放接口已失效）
- *   - cookie 只从环境变量 / Redis 读取，不写进配置文件，也不会被打印或回显
+ *   - 网易云 cookie 只从环境变量 EKN_MUSIC_NETEASE_COOKIE（或配置文件）读取。
+ *     故意不提供聊天录入命令：云崽会在鉴权前把消息正文写进日志（lib/plugins/loader.js:310），
+ *     在聊天里发 cookie 必然泄漏；#填写网易ck 只保留为「已废弃」提示。
  */
 import plugin from '../../lib/plugin.js'
 import { config } from '../../lib/config.js'
 import { logger } from '../../lib/logger.js'
-import { store } from '../../lib/store.js'
 import { isFeatureEnabled, clearGateCache } from '../../lib/registry.js'
 import { NeteaseProvider } from './netease.js'
 import { QQProvider } from './qq.js'
@@ -28,8 +28,6 @@ import { sendSong } from './send.js'
 import { MusicError, toUserMessage } from './errors.js'
 
 const log = logger.child('music')
-
-const COOKIE_KEY = store.key('music', 'netease', 'cookie')
 
 const SOURCE_ALIASES = {
   网易云: 'netease',
@@ -50,7 +48,8 @@ function resolveAlias(alias) {
 const ctx = {
   providers: new Map(),
   cfg: {},
-  cooldown: new Map(),
+  // 搜索与播放分开计冷却：搜完立刻 #听<序号> 是正常流程，不能被搜索的冷却吞掉
+  cooldown: { search: new Map(), play: new Map() },
   inflight: 0,
 }
 
@@ -85,23 +84,40 @@ function pickProvider(alias) {
   return provider ? { provider } : { error: `音源「${id}」不可用` }
 }
 
-/** 运行时写入的 cookie 优先于环境变量 / 配置文件 */
-async function neteaseCookie() {
-  const runtime = await store.get(COOKIE_KEY)
-  return runtime || config.get('music.netease.cookie', '') || ''
+/**
+ * 播放时的音源选择：显式指定（如 #网易播放）优先；
+ * 否则默认音源不能播放时退到第一个可播音源，避免 #播放 / 歌单播放落到只能搜索的 QQ。
+ */
+function pickPlayableProvider(alias) {
+  if (alias) return pickProvider(alias)
+
+  const preferred = pickProvider()
+  if (preferred.error || preferred.provider.canPlay) return preferred
+
+  for (const id of ctx.cfg.sources ?? []) {
+    const provider = ctx.providers.get(id)
+    if (provider?.canPlay) return { provider, fallbackFrom: preferred.provider.label }
+  }
+  return { error: '当前没有可播放的音源（QQ 仅支持搜索），请发送 #点歌 网易云 <歌名> 后用 #听<序号> 播放' }
 }
 
-function hitCooldown(e) {
+/** 网易云 cookie：环境变量优先（配置层已处理），不读聊天记录、不落日志 */
+function neteaseCookie() {
+  return config.get('music.netease.cookie', '') || ''
+}
+
+function hitCooldown(e, bucket) {
   const seconds = Number(ctx.cfg.limit?.userCooldown || 0)
   if (seconds <= 0 || !e.user_id) return true
 
+  const map = ctx.cooldown[bucket]
   const now = Date.now()
   const key = String(e.user_id)
-  if ((ctx.cooldown.get(key) ?? 0) > now) return false
-  ctx.cooldown.set(key, now + seconds * 1000)
+  if ((map.get(key) ?? 0) > now) return false
+  map.set(key, now + seconds * 1000)
 
-  if (ctx.cooldown.size > 2000) {
-    for (const [id, until] of ctx.cooldown) if (until <= now) ctx.cooldown.delete(id)
+  if (map.size > 2000) {
+    for (const [id, until] of map) if (until <= now) map.delete(id)
   }
   return true
 }
@@ -124,9 +140,9 @@ async function guard(e, fn) {
 }
 
 /** 开关 + 冷却 + 并发上限 + 异常兜底，用于搜索与播放 */
-async function run(e, fn) {
+async function run(e, fn, bucket = 'play') {
   if (!(await isFeatureEnabled('music', scopeOf(e)))) return
-  if (!hitCooldown(e)) return
+  if (!hitCooldown(e, bucket)) return
 
   const maxConcurrent = Number(ctx.cfg.limit?.maxConcurrent || 0)
   if (maxConcurrent > 0 && ctx.inflight >= maxConcurrent) {
@@ -148,7 +164,7 @@ async function playSong(e, sourceId, song) {
   const provider = ctx.providers.get(sourceId)
   if (!provider) throw new MusicError('音源不可用')
 
-  const auth = sourceId === 'netease' ? { cookie: await neteaseCookie() } : {}
+  const auth = sourceId === 'netease' ? { cookie: neteaseCookie() } : {}
   const audio = await provider.play(song, auth)
   await sendSong(e, {
     song,
@@ -177,15 +193,16 @@ async function playFirstPlayable(e, provider, songs) {
   throw lastError ?? new MusicError('没有可播放的歌曲')
 }
 
-/** 歌单播放：按歌名搜第一首 */
+/** 歌单播放：按歌名搜第一首可播的 */
 async function playByKeyword(e, keyword, position, total) {
-  const { provider, error } = pickProvider()
+  const { provider, error, fallbackFrom } = pickPlayableProvider()
   if (error) return e.reply(error)
 
   const songs = await provider.search(keyword, { limit: candidateCount() })
   if (!songs.length) return e.reply(`歌单第 ${position + 1} 首「${keyword}」没搜到，已跳过`)
 
-  await e.reply(`正在播放歌单 ${position + 1}/${total}：${keyword}`)
+  const note = fallbackFrom ? `（默认音源 ${fallbackFrom} 不支持播放，已改用 ${provider.label}）` : ''
+  await e.reply(`正在播放歌单 ${position + 1}/${total}：${keyword}${note}`)
   return await playFirstPlayable(e, provider, songs)
 }
 
@@ -205,37 +222,46 @@ export default class Music extends plugin {
         { reg: '^#?去除歌单\\s*(\\d+)$', fnc: 'removePlaylist' },
         { reg: '^#?(顺序播放|下一首|上一首)$', fnc: 'playPlaylist' },
         { reg: '^#?播歌单\\s*(\\d+)$', fnc: 'playPlaylistAt' },
-        { reg: '^#?填写网易ck\\s*(.+)$', fnc: 'setCookie', permission: 'master' },
+        // 已废弃：只提示、不保存（聊天内容会进宿主日志）
+        { reg: '^#?填写网易ck(?:\\s*(.*))?$', fnc: 'cookieDeprecated' },
       ],
     })
   }
 
   async search(e) {
-    return await run(e, async () => {
-      const match = e.msg.match(/^#?点歌\s*(网易云|网易|netease|qq|QQ|酷狗|kugou)?\s*(.*)$/i)
-      const keyword = (match?.[2] ?? '').trim()
-      if (!keyword) return e.reply('请发送 #点歌 <歌名>，例如：#点歌 晴天')
+    return await run(
+      e,
+      async () => {
+        const match = e.msg.match(/^#?点歌\s*(网易云|网易|netease|qq|QQ|酷狗|kugou)?\s*(.*)$/i)
+        const keyword = (match?.[2] ?? '').trim()
+        if (!keyword) return e.reply('请发送 #点歌 <歌名>，例如：#点歌 晴天')
 
-      const { provider, error } = pickProvider(match?.[1])
-      if (error) return e.reply(error)
+        const { provider, error } = pickProvider(match?.[1])
+        if (error) return e.reply(error)
 
-      const pageSize = Number(ctx.cfg.list?.pageSize || 10)
-      // 个别后端会忽略 limit（QQ 固定返回 30 条），这里统一截断，避免刷屏
-      const songs = (await provider.search(keyword, { limit: pageSize })).slice(0, pageSize)
-      if (!songs.length) return e.reply(`没有找到与「${keyword}」相关的歌曲`)
+        const pageSize = Number(ctx.cfg.list?.pageSize || 10)
+        // 个别后端会忽略 limit（QQ 固定返回 30 条），这里统一截断，避免刷屏
+        const songs = (await provider.search(keyword, { limit: pageSize })).slice(0, pageSize)
+        if (!songs.length) return e.reply(`没有找到与「${keyword}」相关的歌曲`)
 
-      await session.save(
-        e.user_id,
-        { keyword, source: provider.id, songs },
-        Number(ctx.cfg.search?.sessionTtl || 600),
-      )
+        await session.save(
+          e.user_id,
+          { keyword, source: provider.id, songs },
+          Number(ctx.cfg.search?.sessionTtl || 600),
+        )
 
-      const lines = songs.map((song, index) => `${index + 1}. ${song.name}${song.artist ? ` - ${song.artist}` : ''}`)
-      const tip = provider.canPlay
-        ? '回复 #听<序号> 播放，例如 #听1'
-        : `${provider.label} 音源暂不支持直接播放，仅提供链接`
-      return e.reply(`「${keyword}」找到 ${songs.length} 首（${provider.label}）：\n${lines.join('\n')}\n${tip}`)
-    })
+        // 不能播放的音源（QQ）必须把链接给出来，否则「仅提供链接」就是空话
+        const lines = songs.map((song, index) => {
+          const head = `${index + 1}. ${song.name}${song.artist ? ` - ${song.artist}` : ''}`
+          return provider.canPlay ? head : `${head}\n   ${song.link}`
+        })
+        const tip = provider.canPlay
+          ? '回复 #听<序号> 播放，例如 #听1'
+          : `${provider.label} 音源暂不支持直接播放，请点击上面的链接试听`
+        return e.reply(`「${keyword}」找到 ${songs.length} 首（${provider.label}）：\n${lines.join('\n')}\n${tip}`)
+      },
+      'search',
+    )
   }
 
   async playIndex(e) {
@@ -247,17 +273,24 @@ export default class Music extends plugin {
       const song = data.songs[index - 1]
       if (!song) return e.reply(`序号超出范围（1~${data.songs.length}）`)
 
+      const provider = ctx.providers.get(data.source)
+      if (provider && !provider.canPlay) {
+        return e.reply(`${provider.label} 音源暂不支持直接播放，可点击链接试听：\n${song.link}`)
+      }
       return await playSong(e, data.source, song)
     })
   }
 
   async playDirect(e) {
     return await run(e, async () => {
-      const keyword = e.msg.replace(/^#?(网易)?播放\s*/, '').trim()
+      const match = e.msg.match(/^#?(网易)?播放\s*(.*)$/)
+      const keyword = (match?.[2] ?? '').trim()
       if (!keyword) return e.reply('请发送 #播放 <歌名>，例如：#播放 晴天')
 
-      const { provider, error } = pickProvider()
+      // #网易播放 明确要求网易云；#播放 在默认音源不可播时自动换可播音源
+      const { provider, error, fallbackFrom } = pickPlayableProvider(match?.[1] ? '网易云' : undefined)
       if (error) return e.reply(error)
+      if (fallbackFrom) await e.reply(`默认音源 ${fallbackFrom} 不支持播放，已改用 ${provider.label}`)
 
       const songs = await provider.search(keyword, { limit: candidateCount() })
       if (!songs.length) return e.reply(`没有找到与「${keyword}」相关的歌曲`)
@@ -328,16 +361,18 @@ export default class Music extends plugin {
     })
   }
 
-  async setCookie(e) {
-    const raw = e.msg.replace(/^#?填写网易ck\s*/, '').trim()
-    // 允许直接粘贴整段 Cookie，这里只取 MUSIC_U
-    const cookie = raw.match(/MUSIC_U=([0-9a-fA-F]+)/)?.[1] ?? raw
-    if (!/^[0-9a-fA-F]{64,1024}$/.test(cookie)) {
-      return e.reply('cookie 格式不对：需要 MUSIC_U 的值（一长串十六进制字符）')
-    }
-
-    await store.set(COOKIE_KEY, cookie)
-    log.info(`用户 ${e.user_id} 更新了网易云 cookie`)
-    return e.reply('网易云 cookie 已保存（只存在 Redis，不会写入配置文件）')
+  /**
+   * 已废弃：云崽会在鉴权前把消息正文写进日志（lib/plugins/loader.js:310），
+   * 在聊天里发 cookie 必然泄漏，所以这里只提示，不保存、不回显、不记日志。
+   */
+  async cookieDeprecated(e) {
+    return e.reply(
+      [
+        '出于安全考虑，#填写网易ck 已取消：聊天内容会进入机器人日志，cookie 必然泄漏。',
+        '请改用环境变量 EKN_MUSIC_NETEASE_COOKIE（写入后重启生效）。',
+        '如果你刚才发送了真实 cookie，请尽快在网易云退出登录并重新登录，使其失效。',
+      ].join('\n'),
+      true,
+    )
   }
 }

@@ -248,6 +248,15 @@ if (wantMusic) {
     else fail(`QQ 音源 play() 抛出了非预期错误：${err.message}`)
   }
 
+  // 零结果：官方接口只返回 songCount、省略 songs，必须当成空数组而不是故障
+  try {
+    const empty = await netease.search('⁮⁯⁬⁭⁮⁯', { limit: 5 })
+    if (Array.isArray(empty)) ok(`零结果关键词返回数组（${empty.length} 首），未误报格式异常`)
+    else fail('零结果关键词返回值不是数组')
+  } catch (err) {
+    fail(`零结果关键词被当成接口故障：${err.message}`)
+  }
+
   // ---- 6.2 会话与歌单（存储层） ----
   try {
     await session.save(uid, { keyword, source: 'netease', songs }, 60)
@@ -272,6 +281,7 @@ if (wantMusic) {
     const cursor = await playlist.cursor(uid)
     const removed = await playlist.remove(uid, 1)
     const rest = await playlist.list(uid)
+    const cursorAfter = await playlist.cursor(uid)
     const out = await playlist.remove(uid, 99)
     if (
       first.ok &&
@@ -282,15 +292,41 @@ if (wantMusic) {
       removed.song === '晴天' &&
       rest.length === 1 &&
       rest[0] === '稻香' &&
+      cursorAfter === 0 &&
       !out.ok
     ) {
       ok('歌单增删 / 去重 / 游标 / 越界判定正常')
     } else {
-      fail(`歌单逻辑异常：${JSON.stringify({ first, dup, second, cursor, removed, rest, out })}`)
+      fail(`歌单逻辑异常：${JSON.stringify({ first, dup, second, cursor, removed, rest, cursorAfter, out })}`)
     }
     await playlist.remove(uid, 1)
   } catch (err) {
     fail(`歌单测试出错：${err.message}`)
+  }
+
+  // 并发：两次 add 同时发起都必须保留，否则就是「读整份 → 改 → 写回」丢更新
+  try {
+    const concUser = 'smoke-concurrent'
+    const results = await Promise.all([playlist.add(concUser, '并发A'), playlist.add(concUser, '并发B')])
+    const list = await playlist.list(concUser)
+    if (results.every(item => item.ok) && list.length === 2) ok('并发新增两首歌都保留')
+    else fail(`并发新增丢更新：${JSON.stringify({ results, list })}`)
+  } catch (err) {
+    fail(`并发新增测试出错：${err.message}`)
+  }
+
+  // 删除当前曲目前的歌，游标要前移，否则「下一首」会跳歌
+  try {
+    const curUser = 'smoke-cursor'
+    for (const name of ['A', 'B', 'C', 'D']) await playlist.add(curUser, name)
+    await playlist.setCursor(curUser, 1) // 正在播 B
+    await playlist.remove(curUser, 1) // 删掉 A
+    const list = await playlist.list(curUser)
+    const cursor = await playlist.cursor(curUser)
+    if (list.join(',') === 'B,C,D' && cursor === 0) ok('删除前面的歌曲后游标前移，「下一首」不会跳歌')
+    else fail(`游标未跟随删除：${JSON.stringify({ list, cursor })}`)
+  } catch (err) {
+    fail(`游标测试出错：${err.message}`)
   }
 
   if (
@@ -303,7 +339,65 @@ if (wantMusic) {
     fail('异常翻译不符合预期')
   }
 
-  // ---- 6.3 命令级：按加载器的方式匹配规则并调用插件类 ----
+  // ---- 6.3 发送兜底 ----
+  const { sendSong } = await import('../features/music/send.js')
+  const fakeSender = recordResult => {
+    const out = []
+    return {
+      out,
+      e: {
+        reply: async content => {
+          out.push(content)
+          // 云崽会把适配器异常包成 { error: [...] } 返回，而不是抛出
+          return content?.type === 'record' ? recordResult : true
+        },
+      },
+    }
+  }
+  const textOnly = out => out.filter(item => typeof item === 'string').join('\n')
+  const sampleSong = { name: '测试', artist: 'A', link: 'https://example.com/s' }
+
+  try {
+    const failed = fakeSender({ error: [new Error('模拟适配器失败')] })
+    await sendSong(failed.e, {
+      song: sampleSong,
+      audio: { url: 'https://example.com/a.mp3', size: 1024 },
+      withInfo: false,
+    })
+    const text = textOnly(failed.out)
+    if (text.includes('语音发送失败') && text.includes(sampleSong.link)) {
+      ok('适配器返回 { error } 时回退为链接（withInfo 关闭也给出链接）')
+    } else {
+      fail(`发送失败兜底异常：${JSON.stringify(failed.out)}`)
+    }
+
+    const oversize = fakeSender(true)
+    await sendSong(oversize.e, {
+      song: sampleSong,
+      audio: { url: 'https://example.com/a.mp3', size: 50 * 1048576 },
+      withInfo: false,
+      maxBytes: 1048576,
+    })
+    const overText = textOnly(oversize.out)
+    if (overText.includes('超出上限') && overText.includes(sampleSong.link)) {
+      ok('音频超限且关闭 withInfo 时，承诺的链接真的出现在回复里')
+    } else {
+      fail(`超限兜底异常：${JSON.stringify(oversize.out)}`)
+    }
+
+    const success = fakeSender({ message_id: 1 })
+    await sendSong(success.e, {
+      song: sampleSong,
+      audio: { url: 'https://example.com/a.mp3', size: 1024 },
+      withInfo: false,
+    })
+    if (success.out.length === 1 && success.out[0]?.type === 'record') ok('发送成功时不产生多余文本')
+    else fail(`发送成功时回复异常：${JSON.stringify(success.out)}`)
+  } catch (err) {
+    fail(`发送兜底测试出错：${err.message}`)
+  }
+
+  // ---- 6.4 命令级：按加载器的方式匹配规则并调用插件类 ----
   const rules = new Music().rule.map(rule => ({ ...rule, reg: new RegExp(rule.reg) }))
   const textOf = content =>
     typeof content === 'string'
@@ -361,19 +455,43 @@ if (wantMusic) {
     }
   }
 
-  await expect(`#点歌 qq ${keyword}`, '仅提供链接')
+  // QQ 只能搜索：列表必须真的给出链接，否则「仅提供链接」就是空话
+  const qqList = await runCmd(`#点歌 qq ${keyword}`)
+  const qqText = qqList.texts.join(' | ')
+  if (qqText.includes('y.qq.com') && qqText.includes('请点击上面的链接试听')) ok('QQ 列表给出了可点击的歌曲链接')
+  else fail(`QQ 列表缺少链接：${qqText || '<无回复>'}`)
+
   await expect('#点歌 酷狗 晴天', '酷狗音源已下线')
   await expect('#我的歌单', '你的歌单还是空的')
   await expect('#新增歌单 晴天', '已加入歌单')
   await expect('#我的歌单', '1. 晴天')
   await expect('#去除歌单 1', '已从歌单移除')
-  await expect('#填写网易ck not-a-cookie', 'cookie 格式不对')
-  // 换音源后同一用户的会话应被覆盖，#听1 不再回到网易云结果
-  const afterQQ = await runCmd('#听1')
-  if (afterQQ.texts.join(' | ').includes('QQ 音源')) ok('后一次 #点歌 覆盖了同一用户的会话')
-  else fail(`会话未被覆盖：${afterQQ.texts.join(' | ') || '<无回复>'}`)
 
-  // ---- 6.4 开关：群 / 用户维度 ----
+  // #填写网易ck 已废弃：不保存、不回显，只提示改用环境变量
+  const cookieCmd = await runCmd('#填写网易ck deadbeef')
+  const cookieText = cookieCmd.texts.join(' | ')
+  const storedCookie = await store.get(store.key('music', 'netease', 'cookie'))
+  if (
+    cookieText.includes('已取消') &&
+    cookieText.includes('EKN_MUSIC_NETEASE_COOKIE') &&
+    !cookieText.includes('deadbeef') &&
+    storedCookie === null
+  ) {
+    ok('#填写网易ck 已废弃：不保存、不回显，只提示改用环境变量')
+  } else {
+    fail(`#填写网易ck 行为异常：${cookieText || '<无回复>'}（存储值 ${storedCookie}）`)
+  }
+
+  // 换音源后同一用户的会话应被覆盖，#听1 给出 QQ 的试听链接
+  const afterQQ = await runCmd('#听1')
+  const afterQQText = afterQQ.texts.join(' | ')
+  if (afterQQText.includes('不支持直接播放') && afterQQText.includes('y.qq.com')) {
+    ok('后一次 #点歌 覆盖了会话，#听1 给出试听链接')
+  } else {
+    fail(`会话未被覆盖或缺少链接：${afterQQText || '<无回复>'}`)
+  }
+
+  // ---- 6.5 开关：群 / 用户维度 ----
   await setFeatureEnabled('music', 'group:smoke-group', false)
   const gatedGroup = await runCmd(`#点歌 ${keyword}`)
   if (!gatedGroup.raw.length) ok('群维度关闭后命令不响应')
@@ -387,7 +505,40 @@ if (wantMusic) {
   else fail(`用户维度关闭后仍有回复：${gatedUser.texts.join(' | ')}`)
   await setFeatureEnabled('music', `user:${uid}`, true)
 
-  // ---- 6.5 播放地址真实性（可选） ----
+  // ---- 6.6 配置热重载：默认音源不可播 / 默认冷却 ----
+  const reload = () => config.reload(true)
+
+  // 默认音源设为 QQ（只能搜索）时，#播放 要自动改用可播音源；#网易播放 必须直接走网易云
+  process.env.EKN_MUSIC_DEFAULT_SOURCE = 'qq'
+  reload()
+  const fallbackPlay = await runCmd(`#播放 ${keyword}`, { user: 'smoke-fallback' })
+  const explicitPlay = await runCmd(`#网易播放 ${keyword}`, { user: 'smoke-explicit' })
+  const fallbackText = fallbackPlay.texts.join(' | ')
+  const explicitText = explicitPlay.texts.join(' | ')
+  if (fallbackText.includes('默认音源') && fallbackText.includes('网易云') && !explicitText.includes('默认音源')) {
+    ok('默认音源为 QQ 时：#播放 自动改用网易云，#网易播放 直接走网易云')
+  } else {
+    fail(`音源回退异常：#播放 -> ${fallbackText || '<无回复>'}；#网易播放 -> ${explicitText || '<无回复>'}`)
+  }
+  delete process.env.EKN_MUSIC_DEFAULT_SOURCE
+  reload()
+
+  // 恢复默认冷却（3 秒）：搜完立刻 #听 必须有响应，连续搜索仍应被限制
+  delete process.env.EKN_MUSIC_LIMIT_USER_COOLDOWN
+  reload()
+  const cdUser = 'smoke-cooldown'
+  const cdSearch = await runCmd(`#点歌 ${keyword}`, { user: cdUser })
+  const cdPlay = await runCmd('#听1', { user: cdUser })
+  const cdSearchAgain = await runCmd(`#点歌 ${keyword}`, { user: cdUser })
+  if (cdSearch.raw.length && cdPlay.raw.length && !cdSearchAgain.raw.length) {
+    ok('默认冷却下：搜索后立刻 #听 有响应，连续搜索仍被限制')
+  } else {
+    fail(
+      `默认冷却行为异常：搜索 ${cdSearch.raw.length} 条、#听 ${cdPlay.raw.length} 条、再次搜索 ${cdSearchAgain.raw.length} 条`,
+    )
+  }
+
+  // ---- 6.7 播放地址真实性（可选） ----
   if (flag('--music-play')) {
     if (!cookie) {
       console.log('    未提供 EKN_MUSIC_NETEASE_COOKIE，跳过播放地址真实性校验')
