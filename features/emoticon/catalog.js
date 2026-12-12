@@ -3,11 +3,21 @@
  *
  * 旧版把 955 个表情的关键词写死在 resources/bq.json（512K，且已与后端 860 个不一致），
  * 这里改为运行时从 /memes/keys + /memes/{key}/info 拉取，永远与后端保持一致。
+ *
+ * 缓存键带后端指纹（baseUrl + keyMap）：热切换后端后不会拿到旧后端的关键词，
+ * 再用新后端去渲染，避免「旧关键词 + 新渲染端」的错配。
  */
+import { createHash } from 'node:crypto'
 import { store } from '../../lib/store.js'
 import { logger } from '../../lib/logger.js'
 
 const log = logger.child('emoticon:catalog')
+
+/** 目录内容只取决于后端地址与 key 映射 */
+function fingerprintOf(client) {
+  const raw = JSON.stringify([client?.baseUrl ?? '', client?.keyMap ?? {}])
+  return createHash('sha1').update(raw).digest('hex').slice(0, 12)
+}
 
 /** 固定并发地处理数组 */
 async function mapPool(items, limit, worker) {
@@ -32,6 +42,9 @@ export class Catalog {
     this.concurrency = concurrency
     this.toleratePartial = toleratePartial
 
+    /** 按后端指纹隔离的缓存键 */
+    this.cacheKey = store.key('emoticon', 'catalog', fingerprintOf(client))
+
     this.memes = new Map()
     /** 首字符 -> 该字符开头的关键词（按长度降序，保证最长匹配） */
     this.index = new Map()
@@ -39,6 +52,8 @@ export class Catalog {
     this.updatedAt = 0
     this.source = 'empty'
     this.loading = null
+    /** 最近一次 ensure() 的结果：{ ok, source, error, at } */
+    this.last = { ok: false, source: 'empty', error: null, at: 0 }
   }
 
   get size() {
@@ -47,6 +62,11 @@ export class Catalog {
 
   get fresh() {
     return this.size > 0 && Date.now() - this.updatedAt < this.ttl * 1000
+  }
+
+  /** 有目录但已过 TTL（可以继续用，同时应在后台刷新） */
+  get stale() {
+    return this.size > 0 && !this.fresh
   }
 
   /** 确保目录可用：内存新鲜 → 直接返回；否则走 Redis 缓存或后端 */
@@ -62,10 +82,14 @@ export class Catalog {
 
   async #load(force) {
     if (!force) {
-      const cached = await store.getJSON(store.key('emoticon', 'catalog'))
+      const cached = await store.getJSON(this.cacheKey)
       if (Array.isArray(cached?.memes) && cached.memes.length) {
         this.#apply(cached.memes, cached.updatedAt, 'redis')
-        if (this.fresh) return this
+        if (this.fresh) {
+          this.last = { ok: true, source: 'redis', error: null, at: Date.now() }
+          return this
+        }
+        log.debug('目录缓存已过期，尝试从后端刷新')
       }
     }
 
@@ -86,9 +110,11 @@ export class Catalog {
 
       this.#apply(memes, Date.now(), 'remote')
       // 缓存存两份 TTL：过期后仍可作为后端不可用时的兜底
-      await store.setJSON(store.key('emoticon', 'catalog'), { updatedAt: this.updatedAt, memes }, this.ttl * 2)
+      await store.setJSON(this.cacheKey, { updatedAt: this.updatedAt, memes }, this.ttl * 2)
+      this.last = { ok: true, source: 'remote', error: null, at: Date.now() }
       log.info(`已从后端拉取表情目录：${this.size} 个表情 / ${this.keywordCount} 个关键词`)
     } catch (err) {
+      this.last = { ok: false, source: this.source, error: err, at: Date.now() }
       if (this.size) {
         log.warn('拉取表情目录失败，继续使用旧缓存', err)
         return this
