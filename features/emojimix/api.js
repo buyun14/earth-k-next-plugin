@@ -7,7 +7,7 @@
  * 这里改用 Intl.Segmenter 按字素切分，再判断是不是恰好两个表情。
  */
 import { request, fetchFirstImage } from '../../lib/http.js'
-import { ToolsError } from './errors.js'
+import { FriendlyError } from '../../lib/errors.js'
 
 const segmenter =
   typeof Intl?.Segmenter === 'function' ? new Intl.Segmenter(undefined, { granularity: 'grapheme' }) : null
@@ -58,25 +58,25 @@ export function matchTwoEmojis(text) {
  */
 export async function fetchEmojiMix([first, second], cfg = {}) {
   const base = String(cfg.api ?? '').trim()
-  if (!base) throw new ToolsError('未配置表情合成接口')
+  if (!base) throw new FriendlyError('未配置表情合成接口')
 
   const url = `${base}${base.includes('?') ? '&' : '?'}emoji1=${encodeURIComponent(first)}&emoji2=${encodeURIComponent(second)}`
   const timeout = Number(cfg.timeout || 12000)
 
   const res = await request(url, { timeout, maxBytes: 1024 * 1024 })
-  if (!res.ok) throw new ToolsError(`表情合成服务异常（HTTP ${res.status}）`)
+  if (!res.ok) throw new FriendlyError(`表情合成服务异常（HTTP ${res.status}）`)
 
   const payload = safeJson(res)
   const text = typeof payload?.text === 'string' ? payload.text : ''
   if (/不支持|请输入正确的\s*emoji/i.test(text)) return { unsupported: true, reason: text }
 
   const imageUrl = payload?.data?.url
-  if (!imageUrl) throw new ToolsError('表情合成服务返回异常', { detail: text })
+  if (!imageUrl) throw new FriendlyError('表情合成服务返回异常', { detail: text })
 
   const image = await fetchFirstImage([imageUrl], {
     timeout,
     maxBytes: Number(cfg.maxBytes || 10 * 1024 * 1024),
   })
-  if (!image) throw new ToolsError('合成结果获取失败')
+  if (!image) throw new FriendlyError('合成结果获取失败')
   return { buffer: image.buffer, contentType: image.contentType }
 }

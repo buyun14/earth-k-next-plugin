@@ -6,7 +6,7 @@
  * 带超时与字段校验，任何一个接口不达标都只是换下一个。
  */
 import { request } from '../../lib/http.js'
-import { ToolsError } from './errors.js'
+import { FriendlyError } from '../../lib/errors.js'
 
 const FIELDS = ['fortuneSummary', 'luckyStar', 'signText', 'unSignText']
 
@@ -42,7 +42,7 @@ export function normalizeFortune(payload) {
  */
 export async function fetchFortune(uin, cfg = {}) {
   const endpoints = Array.isArray(cfg.endpoints) ? cfg.endpoints : []
-  if (!endpoints.length) throw new ToolsError('未配置运势接口')
+  if (!endpoints.length) throw new FriendlyError('未配置运势接口')
 
   let lastError
   for (const endpoint of endpoints) {
@@ -55,12 +55,12 @@ export async function fetchFortune(uin, cfg = {}) {
         maxBytes: 1024 * 1024,
       })
       if (!res.ok) {
-        lastError = new ToolsError(`运势接口返回 HTTP ${res.status}`)
+        lastError = new FriendlyError(`运势接口返回 HTTP ${res.status}`)
         continue
       }
       const data = normalizeFortune(safeJson(res))
       if (!data) {
-        lastError = new ToolsError('运势接口返回格式异常')
+        lastError = new FriendlyError('运势接口返回格式异常')
         continue
       }
       return { ...data, source: endpoint.name || url }
@@ -69,7 +69,7 @@ export async function fetchFortune(uin, cfg = {}) {
     }
   }
 
-  throw lastError ?? new ToolsError('运势接口不可用')
+  throw lastError ?? new FriendlyError('运势接口不可用')
 }
 
 /** 拼成给用户看的文案 */

@@ -25,7 +25,7 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { spawn } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
-import { ToolsError } from './errors.js'
+import { FriendlyError } from '../../lib/errors.js'
 
 /** 命令名 -> 音源目录名 */
 export const INSTRUMENTS = {
@@ -56,23 +56,23 @@ export function parseScore(
   { defaultBpm = 100, minBpm = 30, maxBpm = 300, maxNotes = 120, tailBeats = 1 } = {},
 ) {
   const raw = String(text ?? '').trim()
-  if (!raw) throw new ToolsError('请输入乐谱，例如：#钢琴1 2 3 1 1 2 3 1')
+  if (!raw) throw new FriendlyError('请输入乐谱，例如：#钢琴1 2 3 1 1 2 3 1')
 
   const parts = raw.split('|')
-  if (parts.length > 2) throw new ToolsError('倍速写法不对，示例：#钢琴1 2 3|200')
+  if (parts.length > 2) throw new FriendlyError('倍速写法不对，示例：#钢琴1 2 3|200')
 
   let bpm = defaultBpm
   if (parts.length === 2) {
     const value = parts[1].trim()
-    if (!/^\d+$/.test(value)) throw new ToolsError('倍速必须是正整数，示例：#钢琴1 2 3|200')
+    if (!/^\d+$/.test(value)) throw new FriendlyError('倍速必须是正整数，示例：#钢琴1 2 3|200')
     bpm = Number(value)
-    if (bpm < minBpm || bpm > maxBpm) throw new ToolsError(`倍速需在 ${minBpm}~${maxBpm} 之间`)
+    if (bpm < minBpm || bpm > maxBpm) throw new FriendlyError(`倍速需在 ${minBpm}~${maxBpm} 之间`)
   }
 
   // 每次调用新建正则：带 g 标志的正则复用会带 lastIndex
   const tokens = parts[0].match(/[+-]*\d_*/g) ?? []
-  if (!tokens.length) throw new ToolsError('没有识别到音符，示例：#钢琴1 2 3 1 1 2 3 1')
-  if (tokens.length > maxNotes) throw new ToolsError(`音符太多（${tokens.length} 个），上限 ${maxNotes} 个`)
+  if (!tokens.length) throw new FriendlyError('没有识别到音符，示例：#钢琴1 2 3 1 1 2 3 1')
+  if (tokens.length > maxNotes) throw new FriendlyError(`音符太多（${tokens.length} 个），上限 ${maxNotes} 个`)
 
   const beatMs = 60000 / bpm
   const notes = tokens.map(token => {
@@ -110,7 +110,7 @@ export function parseScore(
  */
 export function resolveNotes(parsed, { sampleDir, instrument, label }) {
   const dir = path.join(sampleDir, instrument)
-  if (!fs.existsSync(dir)) throw new ToolsError(`缺少「${label}」的音源目录，请确认资源已安装`)
+  if (!fs.existsSync(dir)) throw new FriendlyError(`缺少「${label}」的音源目录，请确认资源已安装`)
 
   const missing = new Set()
   const notes = parsed.notes.map(note => {
@@ -123,7 +123,7 @@ export function resolveNotes(parsed, { sampleDir, instrument, label }) {
     return { ...note, file }
   })
 
-  if (missing.size) throw new ToolsError(`「${label}」不支持这些音调：${[...missing].join('、')}`)
+  if (missing.size) throw new FriendlyError(`「${label}」不支持这些音调：${[...missing].join('、')}`)
   return notes
 }
 
@@ -204,7 +204,7 @@ export function buildFfmpegArgs({
  * @returns {Promise<{file:string,size:number,durationMs:number}>}
  */
 export async function renderScore({ notes, totalMs, outFile, ffmpegPath = 'ffmpeg', timeout = 60000, ...options }) {
-  if (!notes?.length) throw new ToolsError('没有可合成的音符')
+  if (!notes?.length) throw new FriendlyError('没有可合成的音符')
 
   const args = buildFfmpegArgs({ notes, totalMs, outFile, ...options })
   await runFfmpeg(ffmpegPath, args, timeout)
@@ -213,9 +213,9 @@ export async function renderScore({ notes, totalMs, outFile, ffmpegPath = 'ffmpe
   try {
     size = fs.statSync(outFile).size
   } catch {
-    throw new ToolsError('合成结果没有生成，请稍后再试')
+    throw new FriendlyError('合成结果没有生成，请稍后再试')
   }
-  if (!size) throw new ToolsError('合成结果为空，请检查音符是否有效')
+  if (!size) throw new FriendlyError('合成结果为空，请检查音符是否有效')
   return { file: outFile, size, durationMs: totalMs }
 }
 
@@ -225,7 +225,7 @@ function runFfmpeg(ffmpegPath, args, timeout) {
     try {
       child = spawn(ffmpegPath, args, { stdio: ['ignore', 'ignore', 'pipe'] })
     } catch (err) {
-      reject(new ToolsError(`无法启动 ffmpeg：${err.message}`))
+      reject(new FriendlyError(`无法启动 ffmpeg：${err.message}`))
       return
     }
 
@@ -242,22 +242,22 @@ function runFfmpeg(ffmpegPath, args, timeout) {
     child.on('error', err => {
       clearTimeout(timer)
       if (err.code === 'ENOENT') {
-        reject(new ToolsError('未检测到 ffmpeg，请先安装并配置环境变量'))
+        reject(new FriendlyError('未检测到 ffmpeg，请先安装并配置环境变量'))
         return
       }
-      reject(new ToolsError(`ffmpeg 启动失败：${err.message}`))
+      reject(new FriendlyError(`ffmpeg 启动失败：${err.message}`))
     })
     child.on('close', code => {
       clearTimeout(timer)
       if (timedOut) {
-        reject(new ToolsError(`合成超时（${timeout}ms），请减少音符或提高倍速`))
+        reject(new FriendlyError(`合成超时（${timeout}ms），请减少音符或提高倍速`))
         return
       }
       if (code === 0) {
         resolve()
         return
       }
-      reject(new ToolsError(`ffmpeg 合成失败（退出码 ${code}）`, { detail: stderr.slice(-500) }))
+      reject(new FriendlyError(`ffmpeg 合成失败（退出码 ${code}）`, { detail: stderr.slice(-500) }))
     })
   })
 }

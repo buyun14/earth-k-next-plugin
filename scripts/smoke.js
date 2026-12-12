@@ -10,8 +10,11 @@
  *   node scripts/smoke.js --list           渲染表情列表图
  *   node scripts/smoke.js --music [歌名]    验证点歌搜索、会话、歌单与命令链路
  *   node scripts/smoke.js --music-play [歌名] 额外校验网易云播放地址（需 EKN_MUSIC_NETEASE_COOKIE）
- *   node scripts/smoke.js --tools           验证弹琴（真实 ffmpeg 合成）、表情匹配与命令链路
- *   node scripts/smoke.js --tools-net       额外请求今日运势与表情合成接口
+ *   node scripts/smoke.js --piano           验证弹琴（真实 ffmpeg 合成与音频质量）与命令链路
+ *   node scripts/smoke.js --fortune         验证今日运势字段校验与命令链路
+ *   node scripts/smoke.js --emojimix        验证表情匹配与命令链路
+ *   node scripts/smoke.js --tools           以上三项一起跑
+ *   node scripts/smoke.js --tools-net       以上三项 + 真实请求今日运势与表情合成接口
  *
  * 不启动机器人、不写 Redis（全局 redis 未注入时自动走内存兜底）。
  */
@@ -29,8 +32,14 @@ const wantMusic = flag('--music') || flag('--music-play')
 // 命令级验证要连续触发同一用户的命令，冒烟时关掉用户冷却（顺带验证环境变量覆盖）
 if (wantMusic) process.env.EKN_MUSIC_LIMIT_USER_COOLDOWN ??= '0'
 
-const wantTools = flag('--tools') || flag('--tools-net')
-if (wantTools) process.env.EKN_TOOLS_LIMIT_USER_COOLDOWN ??= '0'
+const wantAll = flag('--tools') || flag('--tools-net')
+const wantPiano = wantAll || flag('--piano')
+const wantFortune = wantAll || flag('--fortune')
+const wantEmojiMix = wantAll || flag('--emojimix')
+const wantNet = flag('--tools-net')
+if (wantPiano) process.env.EKN_PIANO_LIMIT_USER_COOLDOWN ??= '0'
+if (wantFortune) process.env.EKN_FORTUNE_LIMIT_USER_COOLDOWN ??= '0'
+if (wantEmojiMix) process.env.EKN_EMOJIMIX_LIMIT_USER_COOLDOWN ??= '0'
 
 // 模拟云崽运行时全局对象
 const consoleLogger = {
@@ -572,30 +581,69 @@ if (wantMusic) {
   }
 }
 
-if (wantTools) {
-  console.log('== 7. 小功能 ==')
+// ---- 弹琴 / 今日运势 / 表情合成共用：按加载器的方式匹配规则并调用插件类 ----
+const makeRunner = PluginClass => {
+  const rules = new PluginClass().rule.map(rule => ({ ...rule, reg: new RegExp(rule.reg) }))
+  const textOf = content =>
+    typeof content === 'string'
+      ? content
+      : content?.type === 'record'
+        ? `[record] ${content.file}`
+        : content?.type === 'image'
+          ? '[image]'
+          : JSON.stringify(content)
+
+  const replies = []
+  async function runCmd(msg, { user = 'smoke-user', group = 'smoke-group' } = {}) {
+    const rule = rules.find(item => item.reg.test(msg))
+    if (!rule) return { texts: ['<没有规则匹配>'], raw: [] }
+
+    const before = replies.length
+    const e = {
+      msg,
+      user_id: user,
+      group_id: group,
+      reply: async content => {
+        replies.push(content)
+        return true
+      },
+    }
+    await new PluginClass()[rule.fnc](e)
+    const raw = replies.slice(before)
+    return { texts: raw.map(textOf), raw }
+  }
+
+  const expect = async (msg, fragment, options) => {
+    const { texts } = await runCmd(msg, options)
+    const joined = texts.join(' | ')
+    if (joined.includes(fragment)) ok(`${msg} -> ${fragment}`)
+    else fail(`${msg} 期望包含「${fragment}」，实际：${joined || '<无回复>'}`)
+  }
+
+  return { rules, runCmd, expect }
+}
+
+if (wantPiano) {
+  console.log('== 7. 弹琴 ==')
   const fs = await import('node:fs')
   const path = await import('node:path')
   const { execFileSync } = await import('node:child_process')
   const { paths } = await import('../lib/config.js')
   const { store } = await import('../lib/store.js')
-  const { setFeatureEnabled } = await import('../lib/registry.js')
-  const { ToolsError, toUserMessage } = await import('../features/tools/errors.js')
+  const { FriendlyError } = await import('../lib/errors.js')
   const { INSTRUMENTS, INSTRUMENT_NAMES, parseScore, resolveNotes, prepareOutput, renderScore, buildFfmpegArgs } =
-    await import('../features/tools/piano.js')
-  const { matchTwoEmojis } = await import('../features/tools/emojimix.js')
-  const { normalizeFortune, fetchFortune, formatFortune } = await import('../features/tools/fortune.js')
-  const toolsModule = await import('../features/tools/index.js')
-  const Tools = toolsModule.default
+    await import('../features/piano/synth.js')
+  const pianoModule = await import('../features/piano/index.js')
+  const Piano = pianoModule.default
 
-  const toolsCfg = config.get('tools', {})
-  const tempDir = String(toolsCfg.piano?.tempDir || '').trim() || path.join(paths.root, 'temp', 'piano')
+  const pianoCfg = config.get('piano', {})
+  const tempDir = String(pianoCfg.tempDir || '').trim() || path.join(paths.root, 'temp', 'piano')
   const expectError = (fn, label) => {
     try {
       fn()
       fail(`${label} 应当报错`)
     } catch (err) {
-      if (err instanceof ToolsError) ok(`${label} -> ${err.message}`)
+      if (err instanceof FriendlyError) ok(`${label} -> ${err.message}`)
       else fail(`${label} 抛出了非预期错误：${err.message}`)
     }
   }
@@ -640,11 +688,11 @@ if (wantTools) {
   expectError(() => parseScore('1 '.repeat(200)), '音符过多')
 
   // ---- 7.2 音源 ----
-  const available = toolsModule.availableInstruments()
+  const available = pianoModule.availableInstruments()
   if (available.length === INSTRUMENT_NAMES.length) ok(`${available.length} 种乐器音源齐全`)
   else fail(`音源缺失：仅有 ${available.join('、') || '无'}`)
 
-  const sampleDir = toolsModule.currentSampleDir()
+  const sampleDir = pianoModule.currentSampleDir()
   const pianoNotes = resolveNotes(parseScore('1 2 3'), {
     sampleDir,
     instrument: INSTRUMENTS['钢琴'],
@@ -815,80 +863,16 @@ if (wantTools) {
     })
     fail('ffmpeg 缺失时应当报错')
   } catch (err) {
-    if (err instanceof ToolsError) ok(`ffmpeg 缺失 -> ${err.message}`)
+    if (err instanceof FriendlyError) ok(`ffmpeg 缺失 -> ${err.message}`)
     else fail(`ffmpeg 缺失时抛出了非预期错误：${err.message}`)
   }
 
-  // ---- 7.4 表情匹配 ----
-  const emojiCases = [
-    ['🥺😂', true],
-    ['  🥺😂  ', true],
-    ['👨‍👩‍👧‍👦😂', true],
-    ['🥺', false],
-    ['🥺😂😀', false],
-    ['哈哈', false],
-    ['12', false],
-    ['#钢琴1 2', false],
-  ]
-  const mismatched = emojiCases.filter(([text, expect]) => Boolean(matchTwoEmojis(text)) !== expect)
-  if (!mismatched.length) ok(`表情匹配 ${emojiCases.length} 组用例全部符合预期（含 ZWJ 序列与前后空格）`)
-  else fail(`表情匹配异常：${mismatched.map(([text]) => `「${text}」`).join('、')}`)
-
-  // ---- 7.5 运势字段与异常翻译 ----
-  const flat = normalizeFortune({ fortuneSummary: '吉', luckyStar: '★★★★', signText: 'a', unSignText: 'b' })
-  const nested = normalizeFortune({ data: { fortuneSummary: '吉', luckyStar: '★', signText: 'a', unSignText: 'b' } })
-  if (flat && nested && !normalizeFortune({ fortuneSummary: '吉' })) {
-    ok('运势字段校验：顶层 / data 两种结构都认，缺字段判失败')
-  } else {
-    fail('运势字段校验异常')
-  }
-  if (toUserMessage(new ToolsError('测试文案')) === '测试文案' && /超时/.test(toUserMessage({ kind: 'timeout' }))) {
-    ok('异常翻译为用户文案正常')
-  } else {
-    fail('异常翻译不符合预期')
-  }
-
-  // ---- 7.6 命令级：按加载器的方式匹配规则并调用插件类 ----
-  const rules = new Tools().rule.map(rule => ({ ...rule, reg: new RegExp(rule.reg) }))
-  const textOf = content =>
-    typeof content === 'string'
-      ? content
-      : content?.type === 'record'
-        ? `[record] ${content.file}`
-        : content?.type === 'image'
-          ? '[image]'
-          : JSON.stringify(content)
-
-  const replies = []
-  async function runCmd(msg, { user = 'smoke-user', group = 'smoke-group' } = {}) {
-    const rule = rules.find(item => item.reg.test(msg))
-    if (!rule) return { texts: ['<没有规则匹配>'], raw: [] }
-
-    const before = replies.length
-    const e = {
-      msg,
-      user_id: user,
-      group_id: group,
-      reply: async content => {
-        replies.push(content)
-        return true
-      },
-    }
-    await new Tools()[rule.fnc](e)
-    const raw = replies.slice(before)
-    return { texts: raw.map(textOf), raw }
-  }
-
-  const expect = async (msg, fragment, options) => {
-    const { texts } = await runCmd(msg, options)
-    const joined = texts.join(' | ')
-    if (joined.includes(fragment)) ok(`${msg} -> ${fragment}`)
-    else fail(`${msg} 期望包含「${fragment}」，实际：${joined || '<无回复>'}`)
-  }
+  // ---- 7.4 命令级 ----
+  const { rules, runCmd, expect } = makeRunner(Piano)
 
   // 回归：旧版规则带 g 标志，同一条消息第二次 test 会因 lastIndex 失效
-  const pianoRule = rules.find(item => item.fnc === 'play')
-  if (pianoRule.reg.test('#钢琴1 2 3') && pianoRule.reg.test('#钢琴1 2 3')) {
+  const playRule = rules.find(item => item.fnc === 'play')
+  if (playRule.reg.test('#钢琴1 2 3') && playRule.reg.test('#钢琴1 2 3')) {
     ok('同一条规则连续匹配两次都命中（无 g 标志状态问题）')
   } else {
     fail('规则匹配带状态，连续匹配失败')
@@ -909,41 +893,145 @@ if (wantTools) {
     fail(`#钢琴 没有生成语音文件：${played.texts.join(' | ') || '<无回复>'}`)
   }
 
-  // accept：非表情消息必须静默且不触网
-  const silent = await new Tools().accept({
-    msg: '哈哈',
+  // ---- 7.5 开关 ----
+  await runCmd('#开启弹琴')
+  const on = await store.get(store.key('feature', 'piano', 'group:smoke-group'))
+  await runCmd('#关闭弹琴')
+  const off = await store.get(store.key('feature', 'piano', 'group:smoke-group'))
+  if (on === '1' && off === '0') ok('#开启 / #关闭弹琴 写入群维度开关')
+  else fail(`弹琴群开关异常：${on} / ${off}`)
+
+  const gated = await runCmd('#弹琴帮助')
+  if (!gated.raw.length) ok('群维度关闭后命令不响应')
+  else fail(`群维度关闭后仍有回复：${gated.texts.join(' | ')}`)
+  await runCmd('#开启弹琴')
+
+  await runCmd('#全局开启弹琴')
+  const globalOn = await store.get(store.key('feature', 'piano', 'global'))
+  await runCmd('#全局关闭弹琴')
+  const globalOff = await store.get(store.key('feature', 'piano', 'global'))
+  if (globalOn === '1' && globalOff === '0') ok('#全局开启 / #全局关闭弹琴 写入全局开关')
+  else fail(`弹琴全局开关异常：${globalOn} / ${globalOff}`)
+  // 全局开关会影响本进程里后续所有弹琴用例，测完立刻恢复
+  await runCmd('#全局开启弹琴')
+}
+
+if (wantFortune) {
+  console.log('== 8. 今日运势 ==')
+  const { store } = await import('../lib/store.js')
+  const { FriendlyError, toUserMessage } = await import('../lib/errors.js')
+  const { normalizeFortune, fetchFortune, formatFortune } = await import('../features/fortune/api.js')
+  const Fortune = (await import('../features/fortune/index.js')).default
+
+  // ---- 8.1 字段校验 ----
+  const flat = normalizeFortune({ fortuneSummary: '吉', luckyStar: '★★★★', signText: 'a', unSignText: 'b' })
+  const nested = normalizeFortune({ data: { fortuneSummary: '吉', luckyStar: '★', signText: 'a', unSignText: 'b' } })
+  if (flat && nested && !normalizeFortune({ fortuneSummary: '吉' })) {
+    ok('运势字段校验：顶层 / data 两种结构都认，缺字段判失败')
+  } else {
+    fail('运势字段校验异常')
+  }
+
+  // ---- 8.2 共用错误翻译 ----
+  if (toUserMessage(new FriendlyError('测试文案')) === '测试文案' && /超时/.test(toUserMessage({ kind: 'timeout' }))) {
+    ok('异常翻译为用户文案正常')
+  } else {
+    fail('异常翻译不符合预期')
+  }
+
+  // ---- 8.3 命令级与开关（不联网） ----
+  const { runCmd, expect } = makeRunner(Fortune)
+
+  await expect('#开启今日运势', '今日运势已开启（本群）')
+  await runCmd('#关闭今日运势')
+  const off = await store.get(store.key('feature', 'fortune', 'group:smoke-group'))
+  // 开关判定先于请求，所以关闭后不会触网
+  const gated = await runCmd('#今日运势')
+  if (off === '0' && !gated.raw.length) ok('#关闭今日运势 后命令不响应（且不触网）')
+  else fail(`运势开关异常：${off} / ${gated.texts.join(' | ') || '<无回复>'}`)
+  await runCmd('#开启今日运势')
+
+  await runCmd('#全局开启今日运势')
+  const globalOn = await store.get(store.key('feature', 'fortune', 'global'))
+  await runCmd('#全局关闭今日运势')
+  const globalOff = await store.get(store.key('feature', 'fortune', 'global'))
+  if (globalOn === '1' && globalOff === '0') ok('#全局开启 / #全局关闭今日运势 写入全局开关')
+  else fail(`运势全局开关异常：${globalOn} / ${globalOff}`)
+  await runCmd('#全局开启今日运势')
+
+  // ---- 8.4 联网校验（可选） ----
+  if (wantNet) {
+    try {
+      const data = await fetchFortune('123456', config.get('fortune', {}))
+      ok(`今日运势可用（来源 ${data.source}）：${formatFortune(data).split('\n')[0]}`)
+    } catch (err) {
+      fail(`今日运势不可用：${err.message}`)
+    }
+    const real = await runCmd('#今日运势')
+    if (real.texts.join(' ').includes('运势：')) ok('#今日运势 命令返回运势文案')
+    else fail(`#今日运势 命令异常：${real.texts.join(' | ') || '<无回复>'}`)
+  }
+}
+
+if (wantEmojiMix) {
+  console.log('== 9. 表情合成 ==')
+  const { store } = await import('../lib/store.js')
+  const { matchTwoEmojis, fetchEmojiMix } = await import('../features/emojimix/api.js')
+  const EmojiMix = (await import('../features/emojimix/index.js')).default
+
+  // ---- 9.1 表情匹配 ----
+  const emojiCases = [
+    ['🥺😂', true],
+    ['  🥺😂  ', true],
+    ['👨‍👩‍👧‍👦😂', true],
+    ['🥺', false],
+    ['🥺😂😀', false],
+    ['哈哈', false],
+    ['12', false],
+    ['#钢琴1 2', false],
+  ]
+  const mismatched = emojiCases.filter(([text, expected]) => Boolean(matchTwoEmojis(text)) !== expected)
+  if (!mismatched.length) ok(`表情匹配 ${emojiCases.length} 组用例全部符合预期（含 ZWJ 序列与前后空格）`)
+  else fail(`表情匹配异常：${mismatched.map(([text]) => `「${text}」`).join('、')}`)
+
+  // ---- 9.2 accept：非表情消息必须静默且不触网 ----
+  const acceptEvent = msg => ({
+    msg,
     user_id: 'smoke-user',
     group_id: 'smoke-group',
     reply: async () => true,
   })
+  const silent = await new EmojiMix().accept(acceptEvent('哈哈'))
   if (silent === undefined) ok('非表情消息不触发 accept')
   else fail(`非表情消息触发了 accept：${JSON.stringify(silent)}`)
 
-  // ---- 7.7 开关 ----
+  // ---- 9.3 开关 ----
+  const { runCmd, expect } = makeRunner(EmojiMix)
+
   await runCmd('#开启表情合成')
   const on = await store.get(store.key('feature', 'emojimix', 'group:smoke-group'))
   await runCmd('#关闭表情合成')
   const off = await store.get(store.key('feature', 'emojimix', 'group:smoke-group'))
   if (on === '1' && off === '0') ok('#开启 / #关闭表情合成 写入群维度开关')
-  else fail(`表情合成开关异常：${on} / ${off}`)
+  else fail(`表情合成群开关异常：${on} / ${off}`)
 
-  await setFeatureEnabled('tools', 'group:smoke-group', false)
-  const gated = await runCmd('#弹琴帮助')
-  if (!gated.raw.length) ok('群维度关闭后命令不响应')
-  else fail(`群维度关闭后仍有回复：${gated.texts.join(' | ')}`)
-  await setFeatureEnabled('tools', 'group:smoke-group', true)
+  const gated = await new EmojiMix().accept(acceptEvent('🥺😂'))
+  if (gated === undefined) ok('群维度关闭后两个表情不触发合成（且不触网）')
+  else fail(`群维度关闭后仍触发了合成：${JSON.stringify(gated)}`)
+  await runCmd('#开启表情合成')
 
-  // ---- 7.8 联网校验（可选） ----
-  if (flag('--tools-net')) {
+  await runCmd('#全局开启表情合成')
+  const globalOn = await store.get(store.key('feature', 'emojimix', 'global'))
+  await runCmd('#全局关闭表情合成')
+  const globalOff = await store.get(store.key('feature', 'emojimix', 'global'))
+  if (globalOn === '1' && globalOff === '0') ok('#全局开启 / #全局关闭表情合成 写入全局开关')
+  else fail(`表情合成全局开关异常：${globalOn} / ${globalOff}`)
+  await runCmd('#全局开启表情合成')
+
+  // ---- 9.4 联网校验（可选） ----
+  if (wantNet) {
     try {
-      const data = await fetchFortune('123456', toolsCfg.fortune)
-      ok(`今日运势可用（来源 ${data.source}）：${formatFortune(data).split('\n')[0]}`)
-    } catch (err) {
-      fail(`今日运势不可用：${err.message}`)
-    }
-    try {
-      const { fetchEmojiMix } = await import('../features/tools/emojimix.js')
-      const result = await fetchEmojiMix(['🥺', '😂'], toolsCfg.emojimix)
+      const result = await fetchEmojiMix(['🥺', '😂'], config.get('emojimix', {}))
       if (result.unsupported) fail(`表情合成接口返回不支持：${result.reason}`)
       else ok(`表情合成返回 ${result.buffer.length} 字节 ${result.contentType}`)
     } catch (err) {
