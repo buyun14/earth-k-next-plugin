@@ -160,37 +160,41 @@ export default class Marry extends plugin {
     const pre = await begin(e)
     if (preflight(e, pre)) return false
 
-    const list = await pairStore.load(e.group_id)
-    const mine = pairStore.find(list, e.user_id)
-    if (mine) return await alreadyMarried(e, mine)
+    // 配对写回后再下载头像和发送消息。
+    const reply = await pairStore.withGroupUpdate(e.group_id, async list => {
+      const mine = pairStore.find(list, e.user_id)
+      if (mine) return () => alreadyMarried(e, mine)
 
-    if (Math.random() < rate(ctx.cfg.failRate, 0.3)) {
-      return e.reply('真可惜，娶老婆失败了，嘤嘤嘤', true)
-    }
+      if (Math.random() < rate(ctx.cfg.failRate, 0.3)) {
+        return () => e.reply('真可惜，娶老婆失败了，嘤嘤嘤', true)
+      }
 
-    let members
-    try {
-      members = (await listMembers(e)).filter(item => item.uin !== String(e.self_id ?? ''))
-    } catch (err) {
-      log.warn('获取群成员失败', err)
-      return e.reply('获取群成员失败，请稍后再试', true)
-    }
-    if (!members.length) return e.reply('群里一个人都没有，我娶谁去？', true)
+      let members
+      try {
+        members = (await listMembers(e)).filter(item => item.uin !== String(e.self_id ?? ''))
+      } catch (err) {
+        log.warn('获取群成员失败', err)
+        return () => e.reply('获取群成员失败，请稍后再试', true)
+      }
+      if (!members.length) return () => e.reply('群里一个人都没有，我娶谁去？', true)
 
-    const target = members[Math.floor(Math.random() * members.length)]
-    if (target.uin === String(e.user_id)) {
-      return e.reply([at(e.user_id), '你今天是单身贵族哦'], true)
-    }
-    if (pairStore.find(list, target.uin)) {
-      return e.reply(['你娶到的人是', at(target.uin), '，但是她已经被娶走了。'], true)
-    }
+      const target = members[Math.floor(Math.random() * members.length)]
+      if (target.uin === String(e.user_id)) {
+        return () => e.reply([at(e.user_id), '你今天是单身贵族哦'], true)
+      }
+      if (pairStore.find(list, target.uin)) {
+        return () => e.reply(['你娶到的人是', at(target.uin), '，但是她已经被娶走了。'], true)
+      }
 
-    await marryTo(e, list, target)
-    return await partnerMessage(e, {
-      partner: target,
-      headline: '你今天的老婆是',
-      tail: '看好她哦，别让她被抢走了。',
+      await marryTo(e, list, target)
+      return () =>
+        partnerMessage(e, {
+          partner: target,
+          headline: '你今天的老婆是',
+          tail: '看好她哦，别让她被抢走了。',
+        })
     })
+    return reply()
   }
 
   /** 强娶指定的人 */
@@ -207,20 +211,23 @@ export default class Marry extends plugin {
       return e.reply('机器人不参与这种活动', true)
     }
 
-    const list = await pairStore.load(e.group_id)
-    if (pairStore.find(list, targetId)) {
-      return e.reply('她今天已经被娶走了，你想干嘛呢。', true)
-    }
-    const mine = pairStore.find(list, e.user_id)
-    if (mine) return await alreadyMarried(e, mine)
+    const reply = await pairStore.withGroupUpdate(e.group_id, async list => {
+      if (pairStore.find(list, targetId)) {
+        return () => e.reply('她今天已经被娶走了，你想干嘛呢。', true)
+      }
+      const mine = pairStore.find(list, e.user_id)
+      if (mine) return () => alreadyMarried(e, mine)
 
-    const target = { uin: String(targetId), name: await memberName(e, targetId) }
-    await marryTo(e, list, target)
-    return await partnerMessage(e, {
-      partner: target,
-      headline: '你今天的老婆是',
-      tail: '看好她哦，别让她被抢走了。',
+      const target = { uin: String(targetId), name: await memberName(e, targetId) }
+      await marryTo(e, list, target)
+      return () =>
+        partnerMessage(e, {
+          partner: target,
+          headline: '你今天的老婆是',
+          tail: '看好她哦，别让她被抢走了。',
+        })
     })
+    return reply()
   }
 
   /** 把别人已经娶走的人抢过来 */
@@ -237,26 +244,30 @@ export default class Marry extends plugin {
       return e.reply('机器人不参与这种活动', true)
     }
 
-    const list = await pairStore.load(e.group_id)
-    if (pairStore.find(list, e.user_id)) {
-      return e.reply('你都已经有对象了，还想抢呢？搞啥呢这是，三妻四妾是吧？爬！', true)
-    }
-    if (!pairStore.find(list, targetId)) {
-      return e.reply('她还没有对象呢，你直接强娶就好了呀', true)
-    }
-    if (Math.random() >= rate(ctx.cfg.stealRate, 0.3)) {
-      return e.reply('没抢着呢，欸嘿', true)
-    }
+    const reply = await pairStore.withGroupUpdate(e.group_id, async list => {
+      if (pairStore.find(list, e.user_id)) {
+        return () => e.reply('你都已经有对象了，还想抢呢？搞啥呢这是，三妻四妾是吧？爬！', true)
+      }
+      if (!pairStore.find(list, targetId)) {
+        return () => e.reply('她还没有对象呢，你直接强娶就好了呀', true)
+      }
+      if (Math.random() >= rate(ctx.cfg.stealRate, 0.3)) {
+        return () => e.reply('没抢着呢，欸嘿', true)
+      }
 
-    const remaining = pairStore.remove(list, targetId)
-    const target = { uin: String(targetId), name: await memberName(e, targetId) }
-    await marryTo(e, remaining, target)
+      const remaining = pairStore.remove(list, targetId)
+      const target = { uin: String(targetId), name: await memberName(e, targetId) }
+      await marryTo(e, remaining, target)
 
-    const avatar = await avatarOf(target.uin)
-    const parts = [at(e.user_id), '\n你成功的抢到了她']
-    if (avatar) parts.push(toImage(avatar.buffer))
-    parts.push(target.name, `(${target.uin})`, '\n运气不错嘛')
-    return e.reply(parts)
+      return async () => {
+        const avatar = await avatarOf(target.uin)
+        const parts = [at(e.user_id), '\n你成功的抢到了她']
+        if (avatar) parts.push(toImage(avatar.buffer))
+        parts.push(target.name, `(${target.uin})`, '\n运气不错嘛')
+        return e.reply(parts)
+      }
+    })
+    return reply()
   }
 
   /** 解除自己的配对 */
@@ -264,11 +275,14 @@ export default class Marry extends plugin {
     const pre = await begin(e)
     if (preflight(e, pre)) return false
 
-    const list = await pairStore.load(e.group_id)
-    if (!pairStore.find(list, e.user_id)) {
+    const removed = await pairStore.withGroupUpdate(e.group_id, async list => {
+      if (!pairStore.find(list, e.user_id)) return false
+      await pairStore.save(e.group_id, pairStore.remove(list, e.user_id), Number(ctx.cfg.pairTtl || 0))
+      return true
+    })
+    if (!removed) {
       return e.reply('醒醒吧，你连对象都没有，跟锤子离婚呢。', true)
     }
-    await pairStore.save(e.group_id, pairStore.remove(list, e.user_id), Number(ctx.cfg.pairTtl || 0))
     return e.reply('没想到你们走到了这一步，那就将来再会吧', true)
   }
 

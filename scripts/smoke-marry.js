@@ -11,14 +11,17 @@
  * 随机抽人用 Math.random 桩固定，保证可重复；头像下载失败只影响是否带图，
  * 不影响任何断言（断言只看文字部分）。
  *
- * image 用例会真的拉起 Chromium 渲染一张列表图（存到 temp/smoke-marry-list.jpg 便于肉眼检查），
- * 并验证渲染超时后退回文本；本机没有 Chromium 时只有这个用例会失败。
+ * image 用例会通过云崽渲染后端生成列表图，并验证渲染超时后退回文本。
+ * 列表图片保存在测试副本的 temp/ 下，随副本清理。
  */
 import { spawnSync } from 'node:child_process'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { isolateTestRun } from './test-workspace.js'
+
+isolateTestRun(import.meta.url)
 
 const SELF = fileURLToPath(import.meta.url)
 const ROOT = path.resolve(path.dirname(SELF), '..')
@@ -30,6 +33,11 @@ const valueOf = name => {
   return index >= 0 ? argv[index + 1] : undefined
 }
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms))
+
+if (flag('--offline')) {
+  // 头像失败走已有的文本或占位图兜底，普通用例无需请求 QQ。
+  globalThis.fetch = async () => new Response(null, { status: 503 })
+}
 
 // ---- 模拟云崽运行时全局对象 ----
 globalThis.logger = {
@@ -291,6 +299,34 @@ async function caseCooldown() {
   await config.close()
 }
 
+async function caseConcurrent() {
+  process.env.EKN_MARRY_LIMIT_USER_COOLDOWN = '0'
+
+  const { config } = await import('../lib/config.js')
+  const { pairs } = await import('../features/marry/pairs.js')
+  const Marry = (await import('../features/marry/index.js')).default
+  const person = uin => ({ uin, name: uin })
+  await pairs.save(500, [
+    { man: person('1001'), woman: person('1002'), at: Date.now() },
+    { man: person('1003'), woman: person('1004'), at: Date.now() },
+  ])
+  const first = makeE({ user_id: 1001 })
+  const second = makeE({ user_id: 1003 })
+  await Promise.all([new Marry().divorce(first), new Marry().divorce(second)])
+  check('同群两对并发离婚均回复成功', [first, second].every(e => lastText(e).includes('将来再会')))
+  check('同群两对并发离婚均已落盘', (await pairs.load(500)).length === 0)
+
+  const a = makeE({ group_id: 501, user_id: 1001, at: 2001 })
+  const b = makeE({ group_id: 501, user_id: 1003, at: 2001 })
+  await Promise.all([new Marry().forceMarry(a), new Marry().forceMarry(b)])
+  const replies = [lastText(a), lastText(b)]
+  const saved = await pairs.load(501)
+  check('同群并发强娶同一人只有一条成功回复', replies.filter(text => text.includes('你今天的老婆是')).length === 1)
+  check('另一条强娶提示对方已有对象', replies.some(text => text.includes('已经被娶走')))
+  check('并发强娶最终只保留一对', saved.length === 1 && saved[0].woman.uin === '2001')
+  await config.close()
+}
+
 async function caseTtl() {
   process.env.EKN_MARRY_FAIL_RATE = '0'
   process.env.EKN_MARRY_LIMIT_USER_COOLDOWN = '0'
@@ -425,11 +461,12 @@ async function caseImage() {
 const CASES = [
   { name: 'main', title: '命令链路（确定性随机）' },
   { name: 'cooldown', title: '冷却按用户生效' },
+  { name: 'concurrent', title: '同群配对并发更新' },
   { name: 'ttl', title: '配对 TTL 到期自动失效' },
-  { name: 'image', title: '群对象列表渲染成图片（需要 Chromium）' },
+  { name: 'image', title: '群对象列表渲染成图片' },
 ]
 
-const RUNNERS = { main: caseMain, cooldown: caseCooldown, ttl: caseTtl, image: caseImage }
+const RUNNERS = { main: caseMain, cooldown: caseCooldown, concurrent: caseConcurrent, ttl: caseTtl, image: caseImage }
 
 async function runChild(name) {
   process.on('unhandledRejection', err => {
@@ -457,7 +494,7 @@ function runParent() {
   }
 
   const only = valueOf('--case')
-  const cases = only ? CASES.filter(item => item.name === only) : CASES
+  const cases = only ? CASES.filter(item => item.name === only) : CASES.filter(item => !flag('--no-media') || item.name !== 'image')
   if (!cases.length) {
     console.error(`未知用例 ${only}`)
     return 2
@@ -466,7 +503,9 @@ function runParent() {
   let bad = 0
   for (const item of cases) {
     console.log(`\n== ${item.title} ==`)
-    const child = spawnSync(process.execPath, [SELF, '--case', item.name], {
+    const args = [SELF, '--case', item.name]
+    if (flag('--offline')) args.push('--offline')
+    const child = spawnSync(process.execPath, args, {
       cwd: ROOT,
       encoding: 'utf8',
       timeout: 120_000,

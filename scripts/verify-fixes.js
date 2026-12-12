@@ -11,7 +11,7 @@
  * 每个用例都在独立子进程里跑（模块级单例与 process.env 需要干净状态），
  * 不启动机器人；需要后端的用例会自己起一个本地假后端。
  * 「双偷三图」会尝试连接本机 meme-generator（127.0.0.1:2233），连不上则跳过。
- * hotswap 用例会临时改写 config/config.yaml 并在结束时恢复。
+ * 用户配置只在临时插件副本内读写。--offline 跳过真实 meme-generator 校验。
  */
 import { spawnSync } from 'node:child_process'
 import fs from 'node:fs'
@@ -19,6 +19,9 @@ import http from 'node:http'
 import path from 'node:path'
 import zlib from 'node:zlib'
 import { fileURLToPath, pathToFileURL } from 'node:url'
+import { isolateTestRun } from './test-workspace.js'
+
+isolateTestRun(import.meta.url)
 
 const SELF = fileURLToPath(import.meta.url)
 const ROOT = path.resolve(path.dirname(SELF), '..')
@@ -213,6 +216,9 @@ const BAD_YAML = ['emoticon:', '  api:', '    baseUrl: "http://x"', '  list: [1,
 // ---- 用例实现 ----
 
 async function caseStore(check) {
+  const { url } = await startServer((_req, res) => sendJson(res, 503, { detail: 'backend down' }))
+  process.env.EKN_EMOTICON_API_BASE_URL = `${url}/memes/`
+
   const calls = { get: 0, set: 0, del: 0 }
   const boom = () => {
     throw new Error('ClientClosedError: The client is closed')
@@ -432,6 +438,8 @@ async function caseImages(check) {
     urlsOf(withReply).join(',') === '/sender.png,/reply.png,/a.png',
     urlsOf(withReply).join(','),
   )
+
+  if (flag('--offline')) return
 
   // ---- 真实后端：双偷必须三张图 ----
   const base = process.env.EKN_EMOTICON_API_BASE_URL || 'http://127.0.0.1:2233/memes/'
@@ -973,6 +981,7 @@ const RUNNERS = {
 
 async function runChild(caseName) {
   stubGlobals()
+  Object.assign(process.env, CASES.find(item => item.name === caseName)?.env)
   let failed = 0
   const check = (name, ok, detail = '') => {
     if (!ok) failed++
@@ -1021,10 +1030,10 @@ async function runParent() {
     console.log(`\n== ${item.title} ==`)
     const args = [SELF, '--case', item.name]
     if (flag('--slow')) args.push('--slow')
+    if (flag('--offline')) args.push('--offline')
     const child = spawnSync(process.execPath, args, {
       cwd: ROOT,
       encoding: 'utf8',
-      env: { ...process.env, ...(item.env ?? {}) },
       timeout: 120_000,
     })
     const out = `${child.stdout ?? ''}${child.stderr ?? ''}`

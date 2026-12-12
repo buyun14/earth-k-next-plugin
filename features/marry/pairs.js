@@ -8,6 +8,7 @@
 import { store } from '../../lib/store.js'
 
 const keyOf = groupId => store.key('marry', 'pairs', String(groupId))
+const groupUpdates = new Map()
 
 /**
  * @typedef {{uin:string,name:string}} Person
@@ -39,6 +40,20 @@ export const pairs = {
   /** @param {Pair[]} list @param {number} [ttl] 秒，0 表示不过期 */
   async save(groupId, list, ttl = 0) {
     await store.setJSON(keyOf(groupId), { pairs: list }, ttl > 0 ? ttl : undefined)
+  },
+
+  /** 单进程内按群排队，从读取最新配对到写回都在同一次更新内完成。 */
+  async withGroupUpdate(groupId, change) {
+    const key = String(groupId)
+    const previous = groupUpdates.get(key) ?? Promise.resolve()
+    const update = previous.then(async () => change(await pairs.load(key)))
+    const tail = update.catch(() => {})
+    groupUpdates.set(key, tail)
+    try {
+      return await update
+    } finally {
+      if (groupUpdates.get(key) === tail) groupUpdates.delete(key)
+    }
   },
 
   /**

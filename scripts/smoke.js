@@ -20,6 +20,10 @@
  */
 
 import zlib from 'node:zlib'
+import { EMPTY_MUSIC_QUERY, startSmokeFixture } from './smoke-fixture.js'
+import { isolateTestRun } from './test-workspace.js'
+
+isolateTestRun(import.meta.url)
 
 const argv = process.argv.slice(2)
 const flag = name => argv.includes(name)
@@ -34,9 +38,12 @@ if (wantMusic) process.env.EKN_MUSIC_LIMIT_USER_COOLDOWN ??= '0'
 
 const wantAll = flag('--tools') || flag('--tools-net')
 const wantPiano = wantAll || flag('--piano')
+const wantPianoMedia = wantPiano && !flag('--no-media')
 const wantFortune = wantAll || flag('--fortune')
 const wantEmojiMix = wantAll || flag('--emojimix')
-const wantNet = flag('--tools-net')
+const offline = flag('--offline')
+const wantNet = flag('--tools-net') && !offline
+const fixture = wantMusic && offline ? await startSmokeFixture() : null
 if (wantPiano) process.env.EKN_PIANO_LIMIT_USER_COOLDOWN ??= '0'
 if (wantFortune) process.env.EKN_FORTUNE_LIMIT_USER_COOLDOWN ??= '0'
 if (wantEmojiMix) process.env.EKN_EMOJIMIX_LIMIT_USER_COOLDOWN ??= '0'
@@ -142,7 +149,7 @@ if (config.issues.unknown.length) fail(`未知配置项：${config.issues.unknow
 if (config.issues.typeErrors.length) fail(`配置类型错误：${config.issues.typeErrors.join('; ')}`)
 if (config.issues.env.length) ok(`环境变量覆盖：${config.issues.env.join(', ')}`)
 
-if (flag('--catalog') || flag('--match') || flag('--render') || flag('--list')) {
+if (!offline && (flag('--catalog') || flag('--match') || flag('--render') || flag('--list'))) {
   console.log('== 2. 表情目录 ==')
   const { MemeClient } = await import('../features/emoticon/client.js')
   const { Catalog } = await import('../features/emoticon/catalog.js')
@@ -264,13 +271,15 @@ if (wantMusic) {
     else fail(`QQ 音源 play() 抛出了非预期错误：${err.message}`)
   }
 
-  // 零结果：官方接口只返回 songCount、省略 songs，必须当成空数组而不是故障
-  try {
-    const empty = await netease.search('⁮⁯⁬⁭⁮⁯', { limit: 5 })
-    if (Array.isArray(empty) && !empty.length) ok('零结果关键词返回空数组')
-    else fail('零结果关键词未返回空数组')
-  } catch (err) {
-    fail(`零结果关键词被当成接口故障：${err.message}`)
+  // 用固定响应校验 songCount: 0 省略 songs 的解析。线上搜索可能为同一查询返回推荐曲目。
+  if (offline) {
+    try {
+      const empty = await netease.search(EMPTY_MUSIC_QUERY, { limit: 5 })
+      if (Array.isArray(empty) && !empty.length) ok('零结果关键词返回空数组')
+      else fail('零结果关键词未返回空数组')
+    } catch (err) {
+      fail(`零结果关键词被当成接口故障：${err.message}`)
+    }
   }
 
   // ---- 6.2 会话与歌单（存储层） ----
@@ -781,6 +790,7 @@ if (wantPiano) {
     return { parsed, notes, outFile, size, costMs: Date.now() - started }
   }
   const audioCase = async (label, fn) => {
+    if (!wantPianoMedia) return
     try {
       await fn()
     } catch (err) {
@@ -875,18 +885,20 @@ if (wantPiano) {
     }
   })
 
-  try {
-    await renderScore({
-      notes: pianoNotes.slice(0, 1),
-      totalMs: pianoNotes[0].durMs,
-      outFile: prepareOutput(tempDir),
-      ffmpegPath: 'ffmpeg-not-installed',
-    })
-    fail('ffmpeg 缺失时应当报错')
-  } catch (err) {
-    if (err instanceof FriendlyError) ok(`ffmpeg 缺失 -> ${err.message}`)
-    else fail(`ffmpeg 缺失时抛出了非预期错误：${err.message}`)
-  }
+  await audioCase('ffmpeg 缺失', async () => {
+    try {
+      await renderScore({
+        notes: pianoNotes.slice(0, 1),
+        totalMs: pianoNotes[0].durMs,
+        outFile: prepareOutput(tempDir),
+        ffmpegPath: 'ffmpeg-not-installed',
+      })
+      fail('ffmpeg 缺失时应当报错')
+    } catch (err) {
+      if (err instanceof FriendlyError) ok(`ffmpeg 缺失 -> ${err.message}`)
+      else fail(`ffmpeg 缺失时抛出了非预期错误：${err.message}`)
+    }
+  })
 
   // ---- 7.4 命令级 ----
   const { rules, runCmd, expect } = makeRunner(Piano)
@@ -901,17 +913,19 @@ if (wantPiano) {
 
   await expect('#弹琴帮助', '可弹的乐器')
   await expect('#钢琴', '请输入乐谱')
-  await expect('#钢琴1 2 3', '[record]')
   await expect('#八音盒1 ++1', '不支持这些音调')
   await expect('#钢琴1 2|abc', '倍速必须是正整数')
 
-  const played = await runCmd('#钢琴1 2 3 4')
-  const record = played.raw.find(item => item?.type === 'record')
-  if (record?.file && fs.existsSync(record.file)) {
-    ok(`#钢琴 生成语音文件 ${record.file.split('/').pop()}`)
-    fs.rmSync(record.file, { force: true })
-  } else {
-    fail(`#钢琴 没有生成语音文件：${played.texts.join(' | ') || '<无回复>'}`)
+  if (wantPianoMedia) {
+    await expect('#钢琴1 2 3', '[record]')
+    const played = await runCmd('#钢琴1 2 3 4')
+    const record = played.raw.find(item => item?.type === 'record')
+    if (record?.file && fs.existsSync(record.file)) {
+      ok(`#钢琴 生成语音文件 ${record.file.split('/').pop()}`)
+      fs.rmSync(record.file, { force: true })
+    } else {
+      fail(`#钢琴 没有生成语音文件：${played.texts.join(' | ') || '<无回复>'}`)
+    }
   }
 
   // ---- 7.5 开关 ----
@@ -1065,4 +1079,5 @@ console.log(process.exitCode ? '== 冒烟测试未通过 ==' : '== 冒烟测试�
 
 // 配置监听器会保持事件循环存活，测试结束需显式退出
 await config.close()
+fixture?.close()
 process.exit(process.exitCode ?? 0)
