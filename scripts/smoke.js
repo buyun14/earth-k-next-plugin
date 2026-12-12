@@ -10,6 +10,11 @@
  *   node scripts/smoke.js --list           渲染表情列表图
  *   node scripts/smoke.js --music [歌名]    验证点歌搜索、会话、歌单与命令链路
  *   node scripts/smoke.js --music-play [歌名] 额外校验网易云播放地址（需 EKN_MUSIC_NETEASE_COOKIE）
+ *   node scripts/smoke.js --piano           验证弹琴（真实 ffmpeg 合成与音频质量）与命令链路
+ *   node scripts/smoke.js --fortune         验证今日运势字段校验与命令链路
+ *   node scripts/smoke.js --emojimix        验证表情匹配与命令链路
+ *   node scripts/smoke.js --tools           以上三项一起跑
+ *   node scripts/smoke.js --tools-net       以上三项 + 真实请求今日运势与表情合成接口
  *
  * 不启动机器人、不写 Redis（全局 redis 未注入时自动走内存兜底）。
  */
@@ -26,6 +31,15 @@ const valueOf = name => {
 const wantMusic = flag('--music') || flag('--music-play')
 // 命令级验证要连续触发同一用户的命令，冒烟时关掉用户冷却（顺带验证环境变量覆盖）
 if (wantMusic) process.env.EKN_MUSIC_LIMIT_USER_COOLDOWN ??= '0'
+
+const wantAll = flag('--tools') || flag('--tools-net')
+const wantPiano = wantAll || flag('--piano')
+const wantFortune = wantAll || flag('--fortune')
+const wantEmojiMix = wantAll || flag('--emojimix')
+const wantNet = flag('--tools-net')
+if (wantPiano) process.env.EKN_PIANO_LIMIT_USER_COOLDOWN ??= '0'
+if (wantFortune) process.env.EKN_FORTUNE_LIMIT_USER_COOLDOWN ??= '0'
+if (wantEmojiMix) process.env.EKN_EMOJIMIX_LIMIT_USER_COOLDOWN ??= '0'
 
 // 模拟云崽运行时全局对象
 const consoleLogger = {
@@ -584,6 +598,465 @@ if (wantMusic) {
           fail(`播放地址请求失败：${err.message}`)
         }
       }
+    }
+  }
+}
+
+// ---- 弹琴 / 今日运势 / 表情合成共用：按加载器的方式匹配规则并调用插件类 ----
+const makeRunner = PluginClass => {
+  const rules = new PluginClass().rule.map(rule => ({ ...rule, reg: new RegExp(rule.reg) }))
+  const textOf = content =>
+    typeof content === 'string'
+      ? content
+      : content?.type === 'record'
+        ? `[record] ${content.file}`
+        : content?.type === 'image'
+          ? '[image]'
+          : JSON.stringify(content)
+
+  const replies = []
+  async function runCmd(msg, { user = 'smoke-user', group = 'smoke-group' } = {}) {
+    const rule = rules.find(item => item.reg.test(msg))
+    if (!rule) return { texts: ['<没有规则匹配>'], raw: [] }
+
+    const before = replies.length
+    const e = {
+      msg,
+      user_id: user,
+      group_id: group,
+      reply: async content => {
+        replies.push(content)
+        return true
+      },
+    }
+    await new PluginClass()[rule.fnc](e)
+    const raw = replies.slice(before)
+    return { texts: raw.map(textOf), raw }
+  }
+
+  const expect = async (msg, fragment, options) => {
+    const { texts } = await runCmd(msg, options)
+    const joined = texts.join(' | ')
+    if (joined.includes(fragment)) ok(`${msg} -> ${fragment}`)
+    else fail(`${msg} 期望包含「${fragment}」，实际：${joined || '<无回复>'}`)
+  }
+
+  return { rules, runCmd, expect }
+}
+
+if (wantPiano) {
+  console.log('== 7. 弹琴 ==')
+  const fs = await import('node:fs')
+  const path = await import('node:path')
+  const { execFileSync } = await import('node:child_process')
+  const { paths } = await import('../lib/config.js')
+  const { store } = await import('../lib/store.js')
+  const { FriendlyError } = await import('../lib/errors.js')
+  const { INSTRUMENTS, INSTRUMENT_NAMES, parseScore, resolveNotes, prepareOutput, renderScore, buildFfmpegArgs } =
+    await import('../features/piano/synth.js')
+  const pianoModule = await import('../features/piano/index.js')
+  const Piano = pianoModule.default
+
+  const pianoCfg = config.get('piano', {})
+  const tempDir = String(pianoCfg.tempDir || '').trim() || path.join(paths.root, 'temp', 'piano')
+  const expectError = (fn, label) => {
+    try {
+      fn()
+      fail(`${label} 应当报错`)
+    } catch (err) {
+      if (err instanceof FriendlyError) ok(`${label} -> ${err.message}`)
+      else fail(`${label} 抛出了非预期错误：${err.message}`)
+    }
+  }
+
+  // ---- 7.1 乐谱解析 ----
+  const basic = parseScore('1 2 3 1 1 2 3 1')
+  if (basic.bpm === 100 && basic.notes.length === 8) {
+    ok(`默认 100 BPM，8 个音符，跨度 ${Math.round(basic.totalMs)}ms`)
+  } else {
+    fail(`默认解析异常：${JSON.stringify({ bpm: basic.bpm, count: basic.notes.length })}`)
+  }
+
+  const fast = parseScore('1 2 3|200')
+  if (fast.bpm === 200 && Math.abs(fast.beatMs - 300) < 1e-9) ok('倍速 200 -> 每拍 300ms')
+  else fail('倍速解析异常')
+
+  const timed = parseScore('1_ 2__ 3___ 4')
+  const factors = timed.notes.map(note => note.factor).join(',')
+  if (factors === '0.5,0.25,0.125,1') {
+    ok(`时值系数 ${factors}，起始 ${timed.notes.map(note => Math.round(note.delayMs)).join('/')}ms`)
+  } else {
+    fail(`时值系数异常：${factors}`)
+  }
+
+  if (parseScore('1 2，3,4').notes.length === 4) ok('空格 / 半角逗号 / 全角逗号都能分隔')
+  else fail('分隔符解析异常')
+
+  // 休止与时值：总时长等于谱面时长，末音按 tailBeats 收尾
+  const withRest = parseScore('1 0 2')
+  const lastNote = withRest.notes.at(-1)
+  if (withRest.notes[1].isRest && Math.abs(withRest.totalMs - 1800) < 1e-6 && Math.abs(lastNote.durMs - 600) < 1e-6) {
+    ok(`休止符按时值占位，总时长 ${withRest.totalMs}ms，末音时值 ${lastNote.durMs}ms`)
+  } else {
+    fail(`休止 / 时值异常：${JSON.stringify(withRest.notes.map(n => [n.token, n.isRest, n.delayMs, n.durMs]))}`)
+  }
+
+  expectError(() => parseScore(''), '空乐谱')
+  expectError(() => parseScore('abc'), '没有音符')
+  expectError(() => parseScore('1 2|abc'), '倍速非数字')
+  expectError(() => parseScore('1 2|5'), '倍速过小')
+  expectError(() => parseScore('1 2|999'), '倍速过大')
+  expectError(() => parseScore('1 '.repeat(200)), '音符过多')
+
+  // ---- 7.2 音源 ----
+  const available = pianoModule.availableInstruments()
+  if (available.length === INSTRUMENT_NAMES.length) ok(`${available.length} 种乐器音源齐全`)
+  else fail(`音源缺失：仅有 ${available.join('、') || '无'}`)
+
+  const sampleDir = pianoModule.currentSampleDir()
+  const pianoNotes = resolveNotes(parseScore('1 2 3'), {
+    sampleDir,
+    instrument: INSTRUMENTS['钢琴'],
+    label: '钢琴',
+  })
+  expectError(
+    () => resolveNotes(parseScore('1 ++1'), { sampleDir, instrument: INSTRUMENTS['八音盒'], label: '八音盒' }),
+    '八音盒的 ++ 音调',
+  )
+
+  const restNotes = resolveNotes(parseScore('1 0 2'), {
+    sampleDir,
+    instrument: INSTRUMENTS['钢琴'],
+    label: '钢琴',
+  })
+  if (restNotes[1].isRest && restNotes[1].file === null && restNotes[0].file && restNotes[2].file) {
+    ok('休止符不占用音源文件（0.mp3 本身是静音）')
+  } else {
+    fail('休止符仍被映射到音源文件')
+  }
+
+  // ---- 7.3 真实合成与音频质量 ----
+  // 只断言时长不够：一段长度正确的静音同样能通过，所以统一解码成浮点 PCM 再量峰值。
+  // 峰值必须在浮点域量，volumedetect 会先转成 16 位整数，测不出超过满幅的信号。
+  const SR = 44100
+  const decodeFloat = args => {
+    // ffmpeg 的进度日志走 stderr，冒烟时丢掉，只保留 stdout 的 PCM
+    const buf = execFileSync('ffmpeg', args, { maxBuffer: 1 << 26, stdio: ['ignore', 'pipe', 'ignore'] })
+    const usable = buf.byteLength - (buf.byteLength % 4)
+    return new Float32Array(buf.buffer.slice(buf.byteOffset, buf.byteOffset + usable))
+  }
+  const decodeFile = file => decodeFloat(['-v', 'error', '-i', file, '-ac', '1', '-ar', String(SR), '-f', 'f32le', '-'])
+  const measure = (pcm, fromSec = 0, toSec = Infinity) => {
+    const from = Math.max(0, Math.floor(fromSec * SR))
+    const to = Math.min(pcm.length, Number.isFinite(toSec) ? Math.floor(toSec * SR) : pcm.length)
+    let peak = 0
+    let sum = 0
+    for (let i = from; i < to; i++) {
+      const value = Math.abs(pcm[i])
+      if (value > peak) peak = value
+      sum += pcm[i] * pcm[i]
+    }
+    return { peak, rms: Math.sqrt(sum / Math.max(1, to - from)) }
+  }
+  const dB = value => (value > 0 ? `${(20 * Math.log10(value)).toFixed(1)}dB` : '-inf')
+  const probeDuration = file => {
+    try {
+      return Number(
+        execFileSync('ffprobe', ['-v', 'error', '-show_entries', 'format=duration', '-of', 'csv=p=0', file], {
+          stdio: ['ignore', 'pipe', 'ignore'],
+        })
+          .toString()
+          .trim(),
+      )
+    } catch {
+      return Number.NaN
+    }
+  }
+  const renderPiano = async (score, build = {}) => {
+    const parsed = parseScore(score)
+    const notes = resolveNotes(parsed, { sampleDir, instrument: INSTRUMENTS['钢琴'], label: '钢琴' })
+    const outFile = prepareOutput(tempDir)
+    const started = Date.now()
+    const { size } = await renderScore({ notes, totalMs: parsed.totalMs, outFile, timeout: 30000, ...build })
+    return { parsed, notes, outFile, size, costMs: Date.now() - started }
+  }
+  const audioCase = async (label, fn) => {
+    try {
+      await fn()
+    } catch (err) {
+      fail(`${label} 执行失败：${err.message}`)
+    }
+  }
+
+  // 7.3.0 基本合成：时长对齐谱面
+  await audioCase('基本合成', async () => {
+    const job = await renderPiano('1 2 3')
+    try {
+      const duration = probeDuration(job.outFile)
+      const expected = job.parsed.totalMs / 1000
+      if (job.size > 0 && Math.abs(duration - expected) < 0.05) {
+        ok(`ffmpeg 合成 ${job.size} 字节 / ${duration.toFixed(3)}s（谱面 ${expected.toFixed(3)}s），用时 ${job.costMs}ms`)
+      } else {
+        fail(`合成结果异常：${job.size} 字节 / ${duration}s，谱面 ${expected.toFixed(3)}s`)
+      }
+    } finally {
+      fs.rmSync(job.outFile, { force: true })
+    }
+  })
+
+  // 7.3.1 最快短音确实有声
+  // 钢琴采样起音在 160ms 左右，而 1___|300 每个音只有 25ms；不对齐起音会整段落在静音里
+  await audioCase('最快短音', async () => {
+    const job = await renderPiano(`${'1___ '.repeat(24)}|300`)
+    try {
+      const pcm = decodeFile(job.outFile)
+      const whole = measure(pcm)
+      const first = measure(pcm, 0, job.parsed.notes[0].durMs / 1000)
+      if (whole.peak > 0.05 && first.peak > 0.05) {
+        ok(
+          `最快短音有声：24 个 1___ @300BPM（每音 ${Math.round(job.parsed.notes[0].durMs)}ms）` +
+            `峰值 ${whole.peak.toFixed(3)}（${dB(whole.peak)}），首音窗口 ${first.peak.toFixed(3)}，` +
+            `总长 ${(pcm.length / SR).toFixed(3)}s，用时 ${job.costMs}ms`,
+        )
+      } else {
+        fail(`最快短音无声：整段峰值 ${whole.peak.toFixed(4)}，首音窗口 ${first.peak.toFixed(4)}`)
+      }
+    } finally {
+      fs.rmSync(job.outFile, { force: true })
+    }
+  })
+
+  // 7.3.2 末尾休止完整保留：总长等于谱面时长，且休止区是静音
+  await audioCase('末尾休止', async () => {
+    const job = await renderPiano('1 2 3 0')
+    try {
+      const pcm = decodeFile(job.outFile)
+      const total = job.parsed.totalMs / 1000
+      const restStart = job.parsed.notes.at(-1).delayMs / 1000
+      const lengthSec = pcm.length / SR
+      const body = measure(pcm, 0, restStart)
+      // 休止区起点留 20ms 余量，避开上一个音符的淡出尾巴
+      const tail = measure(pcm, restStart + 0.02)
+      if (Math.abs(lengthSec - total) < 0.05 && tail.peak < 0.005 && body.peak > 0.05) {
+        ok(
+          `末尾休止完整保留：总长 ${lengthSec.toFixed(3)}s（谱面 ${total.toFixed(3)}s），` +
+            `音符区峰值 ${body.peak.toFixed(3)}，休止区峰值 ${tail.peak.toExponential(1)}`,
+        )
+      } else {
+        fail(
+          `末尾休止异常：总长 ${lengthSec.toFixed(3)}s（谱面 ${total.toFixed(3)}s），` +
+            `音符区峰值 ${body.peak.toFixed(4)}，休止区峰值 ${tail.peak.toExponential(2)}`,
+        )
+      }
+    } finally {
+      fs.rmSync(job.outFile, { force: true })
+    }
+  })
+
+  // 7.3.3 密集重复音编码后仍有峰值余量
+  // 编码前在浮点域确认限幅器真的压住了（自动增益会把输出归一回满幅，等于没限幅）
+  await audioCase('密集重复音', async () => {
+    const job = await renderPiano(`${'1 2 3 4 5 6 7 '.repeat(4)}|300`)
+    try {
+      const encoded = measure(decodeFile(job.outFile))
+      const raw = measure(
+        decodeFloat(buildFfmpegArgs({ notes: job.notes, totalMs: job.parsed.totalMs, outFile: '-', rawFloat: true })),
+      )
+      if (encoded.peak > 0.05 && encoded.peak < 0.99 && raw.peak > 0.05 && raw.peak < 0.95) {
+        ok(
+          `密集重复音有峰值余量：编码前 ${raw.peak.toFixed(3)}（${dB(raw.peak)}），` +
+            `编码后 ${encoded.peak.toFixed(3)}（${dB(encoded.peak)}），用时 ${job.costMs}ms`,
+        )
+      } else {
+        fail(`密集重复音峰值异常：编码前 ${raw.peak.toFixed(4)}，编码后 ${encoded.peak.toFixed(4)}`)
+      }
+    } finally {
+      fs.rmSync(job.outFile, { force: true })
+    }
+  })
+
+  try {
+    await renderScore({
+      notes: pianoNotes.slice(0, 1),
+      totalMs: pianoNotes[0].durMs,
+      outFile: prepareOutput(tempDir),
+      ffmpegPath: 'ffmpeg-not-installed',
+    })
+    fail('ffmpeg 缺失时应当报错')
+  } catch (err) {
+    if (err instanceof FriendlyError) ok(`ffmpeg 缺失 -> ${err.message}`)
+    else fail(`ffmpeg 缺失时抛出了非预期错误：${err.message}`)
+  }
+
+  // ---- 7.4 命令级 ----
+  const { rules, runCmd, expect } = makeRunner(Piano)
+
+  // 回归：旧版规则带 g 标志，同一条消息第二次 test 会因 lastIndex 失效
+  const playRule = rules.find(item => item.fnc === 'play')
+  if (playRule.reg.test('#钢琴1 2 3') && playRule.reg.test('#钢琴1 2 3')) {
+    ok('同一条规则连续匹配两次都命中（无 g 标志状态问题）')
+  } else {
+    fail('规则匹配带状态，连续匹配失败')
+  }
+
+  await expect('#弹琴帮助', '可弹的乐器')
+  await expect('#钢琴', '请输入乐谱')
+  await expect('#钢琴1 2 3', '[record]')
+  await expect('#八音盒1 ++1', '不支持这些音调')
+  await expect('#钢琴1 2|abc', '倍速必须是正整数')
+
+  const played = await runCmd('#钢琴1 2 3 4')
+  const record = played.raw.find(item => item?.type === 'record')
+  if (record?.file && fs.existsSync(record.file)) {
+    ok(`#钢琴 生成语音文件 ${record.file.split('/').pop()}`)
+    fs.rmSync(record.file, { force: true })
+  } else {
+    fail(`#钢琴 没有生成语音文件：${played.texts.join(' | ') || '<无回复>'}`)
+  }
+
+  // ---- 7.5 开关 ----
+  await runCmd('#开启弹琴')
+  const on = await store.get(store.key('feature', 'piano', 'group:smoke-group'))
+  await runCmd('#关闭弹琴')
+  const off = await store.get(store.key('feature', 'piano', 'group:smoke-group'))
+  if (on === '1' && off === '0') ok('#开启 / #关闭弹琴 写入群维度开关')
+  else fail(`弹琴群开关异常：${on} / ${off}`)
+
+  const gated = await runCmd('#弹琴帮助')
+  if (!gated.raw.length) ok('群维度关闭后命令不响应')
+  else fail(`群维度关闭后仍有回复：${gated.texts.join(' | ')}`)
+  await runCmd('#开启弹琴')
+
+  await runCmd('#全局开启弹琴')
+  const globalOn = await store.get(store.key('feature', 'piano', 'global'))
+  await runCmd('#全局关闭弹琴')
+  const globalOff = await store.get(store.key('feature', 'piano', 'global'))
+  if (globalOn === '1' && globalOff === '0') ok('#全局开启 / #全局关闭弹琴 写入全局开关')
+  else fail(`弹琴全局开关异常：${globalOn} / ${globalOff}`)
+  // 全局开关会影响本进程里后续所有弹琴用例，测完立刻恢复
+  await runCmd('#全局开启弹琴')
+}
+
+if (wantFortune) {
+  console.log('== 8. 今日运势 ==')
+  const { store } = await import('../lib/store.js')
+  const { FriendlyError, toUserMessage } = await import('../lib/errors.js')
+  const { normalizeFortune, fetchFortune, formatFortune } = await import('../features/fortune/api.js')
+  const Fortune = (await import('../features/fortune/index.js')).default
+
+  // ---- 8.1 字段校验 ----
+  const flat = normalizeFortune({ fortuneSummary: '吉', luckyStar: '★★★★', signText: 'a', unSignText: 'b' })
+  const nested = normalizeFortune({ data: { fortuneSummary: '吉', luckyStar: '★', signText: 'a', unSignText: 'b' } })
+  if (flat && nested && !normalizeFortune({ fortuneSummary: '吉' })) {
+    ok('运势字段校验：顶层 / data 两种结构都认，缺字段判失败')
+  } else {
+    fail('运势字段校验异常')
+  }
+
+  // ---- 8.2 共用错误翻译 ----
+  if (toUserMessage(new FriendlyError('测试文案')) === '测试文案' && /超时/.test(toUserMessage({ kind: 'timeout' }))) {
+    ok('异常翻译为用户文案正常')
+  } else {
+    fail('异常翻译不符合预期')
+  }
+
+  // ---- 8.3 命令级与开关（不联网） ----
+  const { runCmd, expect } = makeRunner(Fortune)
+
+  await expect('#开启今日运势', '今日运势已开启（本群）')
+  await runCmd('#关闭今日运势')
+  const off = await store.get(store.key('feature', 'fortune', 'group:smoke-group'))
+  // 开关判定先于请求，所以关闭后不会触网
+  const gated = await runCmd('#今日运势')
+  if (off === '0' && !gated.raw.length) ok('#关闭今日运势 后命令不响应（且不触网）')
+  else fail(`运势开关异常：${off} / ${gated.texts.join(' | ') || '<无回复>'}`)
+  await runCmd('#开启今日运势')
+
+  await runCmd('#全局开启今日运势')
+  const globalOn = await store.get(store.key('feature', 'fortune', 'global'))
+  await runCmd('#全局关闭今日运势')
+  const globalOff = await store.get(store.key('feature', 'fortune', 'global'))
+  if (globalOn === '1' && globalOff === '0') ok('#全局开启 / #全局关闭今日运势 写入全局开关')
+  else fail(`运势全局开关异常：${globalOn} / ${globalOff}`)
+  await runCmd('#全局开启今日运势')
+
+  // ---- 8.4 联网校验（可选） ----
+  if (wantNet) {
+    try {
+      const data = await fetchFortune('123456', config.get('fortune', {}))
+      ok(`今日运势可用（来源 ${data.source}）：${formatFortune(data).split('\n')[0]}`)
+    } catch (err) {
+      fail(`今日运势不可用：${err.message}`)
+    }
+    const real = await runCmd('#今日运势')
+    if (real.texts.join(' ').includes('运势：')) ok('#今日运势 命令返回运势文案')
+    else fail(`#今日运势 命令异常：${real.texts.join(' | ') || '<无回复>'}`)
+  }
+}
+
+if (wantEmojiMix) {
+  console.log('== 9. 表情合成 ==')
+  const { store } = await import('../lib/store.js')
+  const { matchTwoEmojis, fetchEmojiMix } = await import('../features/emojimix/api.js')
+  const EmojiMix = (await import('../features/emojimix/index.js')).default
+
+  // ---- 9.1 表情匹配 ----
+  const emojiCases = [
+    ['🥺😂', true],
+    ['  🥺😂  ', true],
+    ['👨‍👩‍👧‍👦😂', true],
+    ['🥺', false],
+    ['🥺😂😀', false],
+    ['哈哈', false],
+    ['12', false],
+    ['#钢琴1 2', false],
+  ]
+  const mismatched = emojiCases.filter(([text, expected]) => Boolean(matchTwoEmojis(text)) !== expected)
+  if (!mismatched.length) ok(`表情匹配 ${emojiCases.length} 组用例全部符合预期（含 ZWJ 序列与前后空格）`)
+  else fail(`表情匹配异常：${mismatched.map(([text]) => `「${text}」`).join('、')}`)
+
+  // ---- 9.2 accept：非表情消息必须静默且不触网 ----
+  const acceptEvent = msg => ({
+    msg,
+    user_id: 'smoke-user',
+    group_id: 'smoke-group',
+    reply: async () => true,
+  })
+  const silent = await new EmojiMix().accept(acceptEvent('哈哈'))
+  if (silent === undefined) ok('非表情消息不触发 accept')
+  else fail(`非表情消息触发了 accept：${JSON.stringify(silent)}`)
+
+  // ---- 9.3 开关 ----
+  const { runCmd, expect } = makeRunner(EmojiMix)
+
+  await runCmd('#开启表情合成')
+  const on = await store.get(store.key('feature', 'emojimix', 'group:smoke-group'))
+  await runCmd('#关闭表情合成')
+  const off = await store.get(store.key('feature', 'emojimix', 'group:smoke-group'))
+  if (on === '1' && off === '0') ok('#开启 / #关闭表情合成 写入群维度开关')
+  else fail(`表情合成群开关异常：${on} / ${off}`)
+
+  const gated = await new EmojiMix().accept(acceptEvent('🥺😂'))
+  if (gated === undefined) ok('群维度关闭后两个表情不触发合成（且不触网）')
+  else fail(`群维度关闭后仍触发了合成：${JSON.stringify(gated)}`)
+  await runCmd('#开启表情合成')
+
+  await runCmd('#全局开启表情合成')
+  const globalOn = await store.get(store.key('feature', 'emojimix', 'global'))
+  await runCmd('#全局关闭表情合成')
+  const globalOff = await store.get(store.key('feature', 'emojimix', 'global'))
+  if (globalOn === '1' && globalOff === '0') ok('#全局开启 / #全局关闭表情合成 写入全局开关')
+  else fail(`表情合成全局开关异常：${globalOn} / ${globalOff}`)
+  await runCmd('#全局开启表情合成')
+
+  // ---- 9.4 联网校验（可选） ----
+  if (wantNet) {
+    try {
+      const result = await fetchEmojiMix(['🥺', '😂'], config.get('emojimix', {}))
+      if (result.unsupported) fail(`表情合成接口返回不支持：${result.reason}`)
+      else ok(`表情合成返回 ${result.buffer.length} 字节 ${result.contentType}`)
+    } catch (err) {
+      fail(`表情合成不可用：${err.message}`)
     }
   }
 }

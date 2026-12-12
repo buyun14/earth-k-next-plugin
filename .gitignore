@@ -11,3 +11,6 @@ config/config.yaml
 
 # scripts/verify-fixes.js 复制插件用的临时目录（正常结束会自动清理）
 .verify-tmp/
+
+# 运行时产物（弹琴的合成中间文件等）
+temp/
