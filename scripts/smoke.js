@@ -206,7 +206,9 @@ if (wantMusic) {
   const musicCfg = config.get('music', {})
   const netease = new NeteaseProvider(musicCfg.netease)
   const qq = new QQProvider(musicCfg.qq)
-  const cookie = config.get('music.netease.cookie', '')
+  const cookieKey = store.key('music', 'netease', 'cookie')
+  const savedCookie = await store.get(cookieKey)
+  const cookie = savedCookie || config.get('music.netease.cookie', '')
   const uid = 'smoke-user'
   console.log(
     `    关键词「${keyword}」，默认音源 ${musicCfg.defaultSource}，存储 ${store.persistent ? 'Redis' : '内存兜底'}，cookie ${cookie ? `已提供（${cookie.length} 字符）` : '未提供'}`,
@@ -251,8 +253,8 @@ if (wantMusic) {
   // 零结果：官方接口只返回 songCount、省略 songs，必须当成空数组而不是故障
   try {
     const empty = await netease.search('⁮⁯⁬⁭⁮⁯', { limit: 5 })
-    if (Array.isArray(empty)) ok(`零结果关键词返回数组（${empty.length} 首），未误报格式异常`)
-    else fail('零结果关键词返回值不是数组')
+    if (Array.isArray(empty) && !empty.length) ok('零结果关键词返回空数组')
+    else fail('零结果关键词未返回空数组')
   } catch (err) {
     fail(`零结果关键词被当成接口故障：${err.message}`)
   }
@@ -277,27 +279,26 @@ if (wantMusic) {
     const first = await playlist.add(uid, '晴天')
     const dup = await playlist.add(uid, '晴天')
     const second = await playlist.add(uid, '稻香')
-    await playlist.setCursor(uid, 1)
-    const cursor = await playlist.cursor(uid)
+    const selected = await playlist.select(uid, 2)
     const removed = await playlist.remove(uid, 1)
     const rest = await playlist.list(uid)
-    const cursorAfter = await playlist.cursor(uid)
+    const current = await playlist.select(uid, '顺序播放')
     const out = await playlist.remove(uid, 99)
     if (
       first.ok &&
       !dup.ok &&
       second.ok &&
-      cursor === 1 &&
+      selected.song === '稻香' &&
       removed.ok &&
       removed.song === '晴天' &&
       rest.length === 1 &&
       rest[0] === '稻香' &&
-      cursorAfter === 0 &&
+      current.song === '稻香' &&
       !out.ok
     ) {
       ok('歌单增删 / 去重 / 游标 / 越界判定正常')
     } else {
-      fail(`歌单逻辑异常：${JSON.stringify({ first, dup, second, cursor, removed, rest, cursorAfter, out })}`)
+      fail(`歌单逻辑异常：${JSON.stringify({ first, dup, second, selected, removed, rest, current, out })}`)
     }
     await playlist.remove(uid, 1)
   } catch (err) {
@@ -315,16 +316,26 @@ if (wantMusic) {
     fail(`并发新增测试出错：${err.message}`)
   }
 
-  // 删除当前曲目前的歌，游标要前移，否则「下一首」会跳歌
+  // 旧版歌单与游标分开保存；选曲和删除交错时仍要以排队顺序更新同一份状态。
   try {
     const curUser = 'smoke-cursor'
-    for (const name of ['A', 'B', 'C', 'D']) await playlist.add(curUser, name)
-    await playlist.setCursor(curUser, 1) // 正在播 B
-    await playlist.remove(curUser, 1) // 删掉 A
-    const list = await playlist.list(curUser)
-    const cursor = await playlist.cursor(curUser)
-    if (list.join(',') === 'B,C,D' && cursor === 0) ok('删除前面的歌曲后游标前移，「下一首」不会跳歌')
-    else fail(`游标未跟随删除：${JSON.stringify({ list, cursor })}`)
+    await store.setJSON(store.key('music', 'playlist', curUser), ['A', 'B', 'C', 'D'])
+    await store.set(store.key('music', 'cursor', curUser), '1')
+    const [selected, removed] = await Promise.all([
+      playlist.select(curUser, '顺序播放'),
+      playlist.remove(curUser, 1),
+    ])
+    const next = await playlist.select(curUser, '下一首')
+    const removedCurrent = await playlist.remove(curUser, 2)
+    const afterCurrent = await playlist.select(curUser, '下一首')
+    if (
+      selected.song === 'B' && removed.song === 'A' && next.song === 'C' &&
+      removedCurrent.song === 'C' && afterCurrent.song === 'D'
+    ) {
+      ok('兼容旧歌单，选曲与删除串行，删除当前曲目后「下一首」顺序正确')
+    } else {
+      fail(`歌单选择顺序异常：${JSON.stringify({ selected, removed, next, removedCurrent, afterCurrent })}`)
+    }
   } catch (err) {
     fail(`游标测试出错：${err.message}`)
   }
@@ -407,15 +418,17 @@ if (wantMusic) {
         : JSON.stringify(content)
 
   const replies = []
-  async function runCmd(msg, { user = uid, group = 'smoke-group' } = {}) {
+  async function runCmd(msg, { user = uid, group = 'smoke-group', isMaster = false } = {}) {
     const rule = rules.find(item => item.reg.test(msg))
     if (!rule) return { texts: ['<没有规则匹配>'], raw: [] }
+    if (rule.permission === 'master' && !isMaster) return { texts: ['暂无权限，只有主人才能操作'], raw: [] }
 
     const before = replies.length
     const e = {
       msg,
       user_id: user,
       group_id: group,
+      isMaster,
       reply: async content => {
         replies.push(content)
         return true
@@ -448,7 +461,7 @@ if (wantMusic) {
     else fail(`#听1 / #播放 都未生成语音段：${[...sessionPlay.texts, ...directPlay.texts].join(' | ') || '<无回复>'}`)
   } else {
     const joined = [...sessionPlay.texts, ...directPlay.texts].join(' | ')
-    if (joined.includes('未配置网易云 cookie') && !recordOf(sessionPlay) && !recordOf(directPlay)) {
+    if (joined.includes('未配置网易云 Cookie') && !recordOf(sessionPlay) && !recordOf(directPlay)) {
       ok('#听1 / #播放 在无 cookie 时给出明确提示')
     } else {
       fail(`无 cookie 时播放提示不符：${joined || '<无回复>'}`)
@@ -467,19 +480,27 @@ if (wantMusic) {
   await expect('#我的歌单', '1. 晴天')
   await expect('#去除歌单 1', '已从歌单移除')
 
-  // #填写网易ck 已废弃：不保存、不回显，只提示改用环境变量
-  const cookieCmd = await runCmd('#填写网易ck deadbeef')
-  const cookieText = cookieCmd.texts.join(' | ')
-  const storedCookie = await store.get(store.key('music', 'netease', 'cookie'))
-  if (
-    cookieText.includes('已取消') &&
-    cookieText.includes('EKN_MUSIC_NETEASE_COOKIE') &&
-    !cookieText.includes('deadbeef') &&
-    storedCookie === null
-  ) {
-    ok('#填写网易ck 已废弃：不保存、不回显，只提示改用环境变量')
-  } else {
-    fail(`#填写网易ck 行为异常：${cookieText || '<无回复>'}（存储值 ${storedCookie}）`)
+  // 用假 Cookie 验证写入、权限和输入解析，测试后恢复原值。
+  try {
+    const sampleCookie = '0123456789abcdef'.repeat(4)
+    const denied = await runCmd(`#填写网易ck ${sampleCookie}`)
+    const deniedValue = await store.get(cookieKey)
+    const invalid = await runCmd('#填写网易ck deadbeef', { isMaster: true })
+    const invalidValue = await store.get(cookieKey)
+    const saved = await runCmd(`#填写网易ck Cookie: MUSIC_U=${sampleCookie}; os=android`, { isMaster: true })
+    const reply = saved.texts.join(' | ')
+    if (
+      denied.texts.some(text => text.includes('只有主人')) && deniedValue === savedCookie &&
+      invalid.texts.some(text => text.includes('格式不对')) && invalidValue === savedCookie &&
+      reply.includes('已设置') && !reply.includes(sampleCookie) && (await store.get(cookieKey)) === sampleCookie
+    ) {
+      ok('#填写网易ck 验证主人权限、格式校验和 Cookie 写入')
+    } else {
+      fail('#填写网易ck 的权限、格式校验或写入行为异常')
+    }
+  } finally {
+    if (savedCookie == null) await store.del(cookieKey)
+    else await store.set(cookieKey, savedCookie)
   }
 
   // 换音源后同一用户的会话应被覆盖，#听1 给出 QQ 的试听链接

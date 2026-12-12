@@ -8,17 +8,17 @@
  *   #我的歌单                    查看自己的歌单
  *   #新增歌单 <歌名> / #去除歌单 <序号>
  *   #顺序播放 / #下一首 / #上一首 / #播歌单 <序号>
+ *   #填写网易ck <cookie>         主人设置网易云 MUSIC_U，即时生效
  *
  * 设计要点：
  *   - 搜索结果按用户存入会话（Redis），#听<序号> 不会串到别人的搜索结果
  *   - 音源可插拔：网易云（搜索 + 播放）、QQ（仅搜索，播放接口已失效）
- *   - 网易云 cookie 只从环境变量 EKN_MUSIC_NETEASE_COOKIE（或配置文件）读取。
- *     故意不提供聊天录入命令：云崽会在鉴权前把消息正文写进日志（lib/plugins/loader.js:310），
- *     在聊天里发 cookie 必然泄漏；#填写网易ck 只保留为「已废弃」提示。
+ *   - 网易云 cookie 优先使用主人通过命令设置的值，其次使用环境变量或配置文件。
  */
 import plugin from '../../lib/plugin.js'
 import { config } from '../../lib/config.js'
 import { logger } from '../../lib/logger.js'
+import { store } from '../../lib/store.js'
 import { isFeatureEnabled, clearGateCache } from '../../lib/registry.js'
 import { NeteaseProvider } from './netease.js'
 import { QQProvider } from './qq.js'
@@ -28,6 +28,7 @@ import { sendSong } from './send.js'
 import { MusicError, toUserMessage } from './errors.js'
 
 const log = logger.child('music')
+const COOKIE_KEY = store.key('music', 'netease', 'cookie')
 
 const SOURCE_ALIASES = {
   网易云: 'netease',
@@ -101,9 +102,8 @@ function pickPlayableProvider(alias) {
   return { error: '当前没有可播放的音源（QQ 仅支持搜索），请发送 #点歌 网易云 <歌名> 后用 #听<序号> 播放' }
 }
 
-/** 网易云 cookie：环境变量优先（配置层已处理），不读聊天记录、不落日志 */
-function neteaseCookie() {
-  return config.get('music.netease.cookie', '') || ''
+async function neteaseCookie() {
+  return (await store.get(COOKIE_KEY)) || config.get('music.netease.cookie', '') || ''
 }
 
 function hitCooldown(e, bucket) {
@@ -164,7 +164,7 @@ async function playSong(e, sourceId, song) {
   const provider = ctx.providers.get(sourceId)
   if (!provider) throw new MusicError('音源不可用')
 
-  const auth = sourceId === 'netease' ? { cookie: neteaseCookie() } : {}
+  const auth = sourceId === 'netease' ? { cookie: await neteaseCookie() } : {}
   const audio = await provider.play(song, auth)
   await sendSong(e, {
     song,
@@ -222,8 +222,7 @@ export default class Music extends plugin {
         { reg: '^#?去除歌单\\s*(\\d+)$', fnc: 'removePlaylist' },
         { reg: '^#?(顺序播放|下一首|上一首)$', fnc: 'playPlaylist' },
         { reg: '^#?播歌单\\s*(\\d+)$', fnc: 'playPlaylistAt' },
-        // 已废弃：只提示、不保存（聊天内容会进宿主日志）
-        { reg: '^#?填写网易ck(?:\\s*(.*))?$', fnc: 'cookieDeprecated' },
+        { reg: '^#?填写网易ck[\\s\\S]*$', fnc: 'setCookie', permission: 'master' },
       ],
     })
   }
@@ -332,47 +331,30 @@ export default class Music extends plugin {
     })
   }
 
-  async playPlaylist(e) {
+  async playPlaylist(e, selection = e.msg.replace(/^#?/, '')) {
     return await run(e, async () => {
-      const action = e.msg.replace(/^#?/, '')
-      const list = await playlist.list(e.user_id)
-      if (!list.length) return e.reply('你的歌单还是空的，发送 #新增歌单 <歌名> 添加')
+      const result = await playlist.select(e.user_id, selection)
+      if (!result.ok) return e.reply(result.reason)
 
-      let cursor = Math.min(await playlist.cursor(e.user_id), list.length - 1)
-      if (action === '下一首') cursor = (cursor + 1) % list.length
-      else if (action === '上一首') cursor = (cursor - 1 + list.length) % list.length
-
-      await playlist.setCursor(e.user_id, cursor)
-      return await playByKeyword(e, list[cursor], cursor, list.length)
+      return await playByKeyword(e, result.song, result.position, result.total)
     })
   }
 
   async playPlaylistAt(e) {
-    return await run(e, async () => {
-      const index = Number.parseInt(e.msg.replace(/^#?播歌单\s*/, ''), 10)
-      const list = await playlist.list(e.user_id)
-      if (!list.length) return e.reply('你的歌单还是空的，发送 #新增歌单 <歌名> 添加')
-      if (!Number.isInteger(index) || index < 1 || index > list.length) {
-        return e.reply(`序号超出范围（1~${list.length}）`)
-      }
-
-      await playlist.setCursor(e.user_id, index - 1)
-      return await playByKeyword(e, list[index - 1], index - 1, list.length)
-    })
+    const index = Number.parseInt(e.msg.replace(/^#?播歌单\s*/, ''), 10)
+    return await this.playPlaylist(e, index)
   }
 
-  /**
-   * 已废弃：云崽会在鉴权前把消息正文写进日志（lib/plugins/loader.js:310），
-   * 在聊天里发 cookie 必然泄漏，所以这里只提示，不保存、不回显、不记日志。
-   */
-  async cookieDeprecated(e) {
-    return e.reply(
-      [
-        '出于安全考虑，#填写网易ck 已取消：聊天内容会进入机器人日志，cookie 必然泄漏。',
-        '请改用环境变量 EKN_MUSIC_NETEASE_COOKIE（写入后重启生效）。',
-        '如果你刚才发送了真实 cookie，请尽快在网易云退出登录并重新登录，使其失效。',
-      ].join('\n'),
-      true,
-    )
+  async setCookie(e) {
+    const raw = e.msg.replace(/^#?填写网易ck\s*(?:Cookie:\s*)?/i, '').trim()
+    if (!raw) return e.reply('请发送 #填写网易ck <MUSIC_U 的值或完整 Cookie>')
+
+    const cookie = (raw.match(/(?:^|;)\s*MUSIC_U\s*=\s*([^;]+)/i)?.[1] ?? raw).trim()
+    if (!/^[0-9a-fA-F]{64,1024}$/.test(cookie)) {
+      return e.reply('Cookie 格式不对，请填写 MUSIC_U 的值或完整 Cookie')
+    }
+
+    await store.set(COOKIE_KEY, cookie)
+    return e.reply('网易云 Cookie 已设置，即时生效')
   }
 }

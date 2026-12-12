@@ -62,13 +62,12 @@ export class NeteaseProvider {
     if (!res.ok) throw new HttpError(`网易云搜索失败（HTTP ${res.status}）`, { status: res.status })
 
     const body = res.json()
-    const result = body?.result
-    if (!result || typeof result !== 'object') {
+    const songs = body?.result?.songs
+    // 官方接口明确返回零结果时可省略 songs，其余缺少有效歌曲列表的响应应尝试备用接口。
+    if (songs == null && body?.result?.songCount === 0) return []
+    if (!Array.isArray(songs)) {
       throw new MusicError(body?.msg || '网易云搜索返回格式异常')
     }
-    // 官方接口零结果时只返回 songCount、省略 songs：这是正常空结果，不是接口故障，
-    // 不能因此触发备用接口（备用源可能返回完全无关的歌）
-    const songs = Array.isArray(result.songs) ? result.songs : []
 
     return songs.map(song => ({
       source: this.id,
@@ -90,7 +89,7 @@ export class NeteaseProvider {
    */
   async play(song, { cookie } = {}) {
     if (!cookie) {
-      throw new MusicError('未配置网易云 cookie，无法获取播放地址（请设置环境变量 EKN_MUSIC_NETEASE_COOKIE 后重启）')
+      throw new MusicError('未配置网易云 Cookie，请由主人发送 #填写网易ck <cookie>，或设置 EKN_MUSIC_NETEASE_COOKIE 后重启')
     }
 
     // ids 为纯数字数组，按已验证的原始格式提交
