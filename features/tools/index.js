@@ -12,6 +12,7 @@
  * 相对旧版（apps/LittleTool.js）的改动：
  *   - 规则不再用带 g 标志的正则：云崽用 reg.test() 匹配，lastIndex 会让规则隔一次失效
  *   - 弹琴在渲染前就校验乐谱、音源与倍速，旧版解析失败会直接抛 TypeError
+ *   - 弹琴合成改为逐采样对齐起音 + 按时值截断淡出 + 限幅，快音不再被吞，尾音不再侵入休止
  *   - 弹琴输出改为每次独立的临时文件，旧版共用 resources/output2.mp3，并发会互相覆盖
  *   - 表情合成改用字素切分，并走 HTTP 底座（超时 / 体积上限 / 结果校验）
  *   - 今日运势的兜底接口纳入统一重试链路，旧版兜底失败会把异常冒到事件循环
@@ -73,6 +74,12 @@ function sampleDir() {
 function tempDir() {
   const custom = String(ctx.cfg.piano?.tempDir ?? '').trim()
   return custom || path.join(paths.root, 'temp', 'piano')
+}
+
+/** 配置里的数值：非数字或非正数时回落到默认值，避免把 0 / NaN 传给解析器与 ffmpeg */
+function positive(value, fallback) {
+  const num = Number(value)
+  return Number.isFinite(num) && num > 0 ? num : fallback
 }
 
 /** 冷却判定：命中则返回 false，并顺手清理过期条目 */
@@ -156,10 +163,11 @@ export default class Tools extends plugin {
 
       const cfg = ctx.cfg.piano ?? {}
       const parsed = parseScore(score, {
-        defaultBpm: Number(cfg.defaultBpm || 100),
-        minBpm: Number(cfg.minBpm || 30),
-        maxBpm: Number(cfg.maxBpm || 300),
-        maxNotes: Number(cfg.maxNotes || 120),
+        defaultBpm: positive(cfg.defaultBpm, 100),
+        minBpm: positive(cfg.minBpm, 30),
+        maxBpm: positive(cfg.maxBpm, 300),
+        maxNotes: positive(cfg.maxNotes, 120),
+        tailBeats: positive(cfg.tailBeats, 1),
       })
       const notes = resolveNotes(parsed, {
         sampleDir: sampleDir(),
@@ -175,9 +183,14 @@ export default class Tools extends plugin {
       try {
         const { size } = await renderScore({
           notes,
+          totalMs: parsed.totalMs,
           outFile,
           ffmpegPath: String(cfg.ffmpegPath || 'ffmpeg'),
-          timeout: Number(cfg.timeout || 60000),
+          timeout: positive(cfg.timeout, 60000),
+          sampleRate: positive(cfg.sampleRate, 44100),
+          bitrate: String(cfg.bitrate || '64k'),
+          limit: positive(cfg.limit, 0.89),
+          fadeMs: positive(cfg.fadeMs, 8),
         })
 
         const maxBytes = Number(cfg.maxBytes || 0)

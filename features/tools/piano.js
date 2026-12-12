@@ -2,19 +2,24 @@
  * 弹琴：把简谱解析成音符序列，再用 ffmpeg 合成一段音频
  *
  * 乐谱语法（与旧版保持一致）：
- *   音调  -1 ~ -7、0、1 ~ 7、+1 ~ +7（钢琴额外支持 ++1 ~ ++7）
- *   时值  音符后加 _ 间隔减半，__ 四分之一，___ 八分之一
+ *   音调  -1 ~ -7、0（休止）、1 ~ 7、+1 ~ +7（钢琴额外支持 ++1 ~ ++7）
+ *   时值  音符后加 _ 时值减半，__ 四分之一，___ 八分之一
  *   分隔  空格或逗号（也接受不加分隔）
  *   倍速  末尾加 |BPM，例如 #钢琴1 2 3|200，默认 100
  *
- * 与旧版的差异：
- *   - 旧版把所有输出写到仓库根目录的 resources/output2.mp3，并发弹琴会互相覆盖；
- *     这里每次渲染用独立临时文件，发送后延时清理
- *   - 旧版解析失败（GetFfmpegCommand 返回 undefined）会直接抛 TypeError；
- *     这里在渲染前就把「没有音符 / 音调不支持 / 倍速非法」拦下来并给出提示
- *   - 旧版用相对文件名 + cwd 找音源，这里用绝对路径，避免 cwd 变化导致找不到文件
- *   - 时值仍然只影响下一个音符的起始时间（音源本身是整段采样），
- *     钢琴目录里带 _ 的短采样时长并不单调（1_ 比 1__ 短），不能当作短样本使用
+ * 合成方式（第一版：逐采样对齐起音 + 按时值淡出 + 限幅后发 MP3）：
+ *   1. 每个音符映射到一个预录采样文件（休止符不占输入）
+ *   2. silenceremove 去掉采样开头的静音，保留 preRollMs 的余量，避免把起音切掉
+ *   3. atrim 截到该音符的时值，afade 做短淡出，adelay 放到谱面起点
+ *   4. amix 叠加（不归一），alimiter 兜底限幅（关闭自动增益）
+ *   5. apad + -t 把输出补齐到谱面时长，末尾休止完整保留
+ *   6. 固定编码参数输出 MP3
+ *
+ * 为什么必须对齐起音：钢琴采样的起音在 160ms 左右，而 `1___|300` 这类快音每个只有 25ms，
+ * 从 0 截断会整段落在静音里，实测 24 个快音会得到完全静音的输出。
+ *
+ * 为什么不能直接用钢琴目录里带 _ 的短采样：它们时长不单调（1_ 1.52s < 1__ 2.25s < 1___ 2.93s），
+ * 不是「同一音的短版本」，所以时值一律用 atrim 截断实现。
  */
 import fs from 'node:fs'
 import path from 'node:path'
@@ -38,14 +43,18 @@ export const INSTRUMENT_NAMES = Object.keys(INSTRUMENTS)
 
 const MAX_UNDERSCORES = 3
 const STDERR_LIMIT = 4000
+const REST = '0'
 
 /**
  * 解析乐谱
  * @param {string} text 去掉命令前缀后的乐谱
- * @param {{defaultBpm?:number,minBpm?:number,maxBpm?:number,maxNotes?:number}} [limits]
- * @returns {{bpm:number,beatMs:number,totalMs:number,notes:Array<{token:string,name:string,factor:number,delayMs:number}>}}
+ * @param {{defaultBpm?:number,minBpm?:number,maxBpm?:number,maxNotes?:number,tailBeats?:number}} [limits]
+ * @returns {{bpm:number,beatMs:number,totalMs:number,notes:Array<{token:string,name:string,factor:number,isRest:boolean,delayMs:number,durMs:number}>}}
  */
-export function parseScore(text, { defaultBpm = 100, minBpm = 30, maxBpm = 300, maxNotes = 120 } = {}) {
+export function parseScore(
+  text,
+  { defaultBpm = 100, minBpm = 30, maxBpm = 300, maxNotes = 120, tailBeats = 1 } = {},
+) {
   const raw = String(text ?? '').trim()
   if (!raw) throw new ToolsError('请输入乐谱，例如：#钢琴1 2 3 1 1 2 3 1')
 
@@ -66,21 +75,36 @@ export function parseScore(text, { defaultBpm = 100, minBpm = 30, maxBpm = 300, 
   if (tokens.length > maxNotes) throw new ToolsError(`音符太多（${tokens.length} 个），上限 ${maxNotes} 个`)
 
   const beatMs = 60000 / bpm
-  let cursor = 0
   const notes = tokens.map(token => {
     const name = token.replace(/_/g, '')
     const underscores = Math.min(token.length - name.length, MAX_UNDERSCORES)
-    const factor = 1 / 2 ** underscores
-    const note = { token, name, factor, delayMs: cursor }
-    cursor += beatMs * factor
-    return note
+    return {
+      token,
+      name,
+      factor: 1 / 2 ** underscores,
+      isRest: name === REST,
+      delayMs: 0,
+      durMs: 0,
+    }
   })
 
-  return { bpm, beatMs, totalMs: cursor, notes }
+  let cursor = 0
+  for (const note of notes) {
+    note.delayMs = cursor
+    cursor += beatMs * note.factor
+  }
+  for (const [index, note] of notes.entries()) {
+    // 末音没有下一个音符可对齐，按 tailBeats 收尾；tailBeats=1 时总长正好等于谱面时长
+    note.durMs =
+      index < notes.length - 1 ? notes[index + 1].delayMs - note.delayMs : beatMs * note.factor * tailBeats
+  }
+
+  const last = notes.at(-1)
+  return { bpm, beatMs, totalMs: last.delayMs + last.durMs, notes }
 }
 
 /**
- * 把音符映射到音源文件，缺失的音调一次性报出来
+ * 把音符映射到音源文件，缺失的音调一次性报出来；休止符不占文件
  * @param {{notes:Array}} parsed parseScore 的结果
  * @param {{sampleDir:string,instrument:string,label:string}} options
  */
@@ -90,6 +114,7 @@ export function resolveNotes(parsed, { sampleDir, instrument, label }) {
 
   const missing = new Set()
   const notes = parsed.notes.map(note => {
+    if (note.isRest) return { ...note, file: null }
     const file = path.join(dir, `${note.name}.mp3`)
     if (!fs.existsSync(file)) {
       missing.add(note.name)
@@ -109,26 +134,79 @@ export function prepareOutput(tempDir) {
 }
 
 /**
- * 用 ffmpeg 把音符合成为一段音频
- * @param {{notes:Array<{file:string,delayMs:number}>,outFile:string,ffmpegPath?:string,timeout?:number}} options
- * @returns {Promise<{file:string,size:number}>}
+ * 拼 ffmpeg 参数（导出供冒烟测试做浮点峰值分析）
+ * @param {object} options
+ * @param {Array} options.notes resolveNotes 的结果
+ * @param {number} options.totalMs 谱面时长
+ * @param {string} options.outFile 输出路径；rawFloat 时应为 '-'
+ * @param {number} [options.sampleRate=44100] 统一采样率（源采样有 11025 与 44100 两种）
+ * @param {string} [options.bitrate='64k'] MP3 码率
+ * @param {number} [options.limit=0.89] 限幅上限（0~1）
+ * @param {number} [options.fadeMs=8] 每个音符的淡出时长
+ * @param {string|null} [options.onsetThreshold='-45dB'] 起音检测阈值；传 null 表示不对齐起音
+ * @param {number} [options.preRollMs=5] 起音前保留的余量
+ * @param {boolean} [options.rawFloat=false] 输出裸 f32le（仅分析用）
  */
-export async function renderScore({ notes, outFile, ffmpegPath = 'ffmpeg', timeout = 60000 }) {
+export function buildFfmpegArgs({
+  notes,
+  totalMs,
+  outFile,
+  sampleRate = 44100,
+  bitrate = '64k',
+  limit = 0.89,
+  fadeMs = 8,
+  onsetThreshold = '-45dB',
+  preRollMs = 5,
+  rawFloat = false,
+}) {
+  const totalSec = (totalMs / 1000).toFixed(3)
+  const audible = notes.filter(note => !note.isRest && note.file)
+  const args = ['-y', '-threads', '4']
+
+  const encode = rawFloat
+    ? ['-ac', '1', '-ar', String(sampleRate), '-f', 'f32le', '-']
+    : ['-ac', '1', '-ar', String(sampleRate), '-b:a', bitrate, outFile]
+
+  // 全休止：直接给一段等长静音，不需要走混音
+  if (!audible.length) {
+    return [...args, '-f', 'lavfi', '-i', `anullsrc=r=${sampleRate}:cl=mono`, '-t', totalSec, ...encode]
+  }
+
+  // 同一个采样文件只解码一次，多个音符共用同一个输入标签
+  const files = [...new Set(audible.map(note => note.file))]
+  const indexOf = new Map(files.map((file, index) => [file, index]))
+  for (const file of files) args.push('-i', file)
+
+  const chains = audible.map((note, index) => {
+    const dur = note.durMs / 1000
+    const fade = Math.min(fadeMs / 1000, dur * 0.3)
+    const align = onsetThreshold
+      ? `silenceremove=start_periods=1:start_threshold=${onsetThreshold}:start_silence=${(preRollMs / 1000).toFixed(3)},`
+      : ''
+    return (
+      `[${indexOf.get(note.file)}]aformat=sample_fmts=fltp:sample_rates=${sampleRate}:channel_layouts=mono,` +
+      `${align}atrim=duration=${dur.toFixed(4)},` +
+      `afade=t=out:st=${Math.max(0, dur - fade).toFixed(4)}:d=${fade.toFixed(4)},` +
+      `adelay=${Math.round(note.delayMs)}:all=1[a${index}]`
+    )
+  })
+
+  const mix = audible.map((_, index) => `[a${index}]`).join('')
+  const graph =
+    `${chains.join(';')};${mix}amix=inputs=${audible.length}:normalize=0,` +
+    `alimiter=limit=${limit}:level=0,apad=whole_dur=${totalSec}[a]`
+
+  return [...args, '-filter_complex', graph, '-map', '[a]', '-t', totalSec, ...encode]
+}
+
+/**
+ * 用 ffmpeg 把音符合成为一段音频
+ * @returns {Promise<{file:string,size:number,durationMs:number}>}
+ */
+export async function renderScore({ notes, totalMs, outFile, ffmpegPath = 'ffmpeg', timeout = 60000, ...options }) {
   if (!notes?.length) throw new ToolsError('没有可合成的音符')
 
-  const args = ['-y', '-threads', '4']
-  for (const note of notes) args.push('-i', note.file)
-
-  const delays = notes.map((note, i) => `[${i}]adelay=${Math.round(note.delayMs)}:all=1[a${i}]`).join(';')
-  const mix = notes.map((_, i) => `[a${i}]`).join('')
-  args.push(
-    '-filter_complex',
-    `${delays};${mix}amix=inputs=${notes.length}:dropout_transition=0:normalize=0[a]`,
-    '-map',
-    '[a]',
-    outFile,
-  )
-
+  const args = buildFfmpegArgs({ notes, totalMs, outFile, ...options })
   await runFfmpeg(ffmpegPath, args, timeout)
 
   let size = 0
@@ -138,7 +216,7 @@ export async function renderScore({ notes, outFile, ffmpegPath = 'ffmpeg', timeo
     throw new ToolsError('合成结果没有生成，请稍后再试')
   }
   if (!size) throw new ToolsError('合成结果为空，请检查音符是否有效')
-  return { file: outFile, size }
+  return { file: outFile, size, durationMs: totalMs }
 }
 
 function runFfmpeg(ffmpegPath, args, timeout) {

@@ -581,7 +581,7 @@ if (wantTools) {
   const { store } = await import('../lib/store.js')
   const { setFeatureEnabled } = await import('../lib/registry.js')
   const { ToolsError, toUserMessage } = await import('../features/tools/errors.js')
-  const { INSTRUMENTS, INSTRUMENT_NAMES, parseScore, resolveNotes, prepareOutput, renderScore } =
+  const { INSTRUMENTS, INSTRUMENT_NAMES, parseScore, resolveNotes, prepareOutput, renderScore, buildFfmpegArgs } =
     await import('../features/tools/piano.js')
   const { matchTwoEmojis } = await import('../features/tools/emojimix.js')
   const { normalizeFortune, fetchFortune, formatFortune } = await import('../features/tools/fortune.js')
@@ -623,6 +623,15 @@ if (wantTools) {
   if (parseScore('1 2，3,4').notes.length === 4) ok('空格 / 半角逗号 / 全角逗号都能分隔')
   else fail('分隔符解析异常')
 
+  // 休止与时值：总时长等于谱面时长，末音按 tailBeats 收尾
+  const withRest = parseScore('1 0 2')
+  const lastNote = withRest.notes.at(-1)
+  if (withRest.notes[1].isRest && Math.abs(withRest.totalMs - 1800) < 1e-6 && Math.abs(lastNote.durMs - 600) < 1e-6) {
+    ok(`休止符按时值占位，总时长 ${withRest.totalMs}ms，末音时值 ${lastNote.durMs}ms`)
+  } else {
+    fail(`休止 / 时值异常：${JSON.stringify(withRest.notes.map(n => [n.token, n.isRest, n.delayMs, n.durMs]))}`)
+  }
+
   expectError(() => parseScore(''), '空乐谱')
   expectError(() => parseScore('abc'), '没有音符')
   expectError(() => parseScore('1 2|abc'), '倍速非数字')
@@ -646,38 +655,161 @@ if (wantTools) {
     '八音盒的 ++ 音调',
   )
 
-  // ---- 7.3 真实合成 ----
-  const outFile = prepareOutput(tempDir)
-  try {
-    const started = Date.now()
-    const { size } = await renderScore({ notes: pianoNotes, outFile, timeout: 30000 })
-    let duration = ''
-    try {
-      duration = execFileSync('ffprobe', [
-        '-v',
-        'error',
-        '-show_entries',
-        'format=duration',
-        '-of',
-        'csv=p=0',
-        outFile,
-      ])
-        .toString()
-        .trim()
-    } catch {
-      /* 没有 ffprobe 就不校验时长 */
-    }
-    if (size > 0) ok(`ffmpeg 合成 ${size} 字节${duration ? ` / ${duration}s` : ''}，用时 ${Date.now() - started}ms`)
-    else fail('合成结果为空')
-  } catch (err) {
-    fail(`合成失败：${err.message}`)
-  } finally {
-    fs.rmSync(outFile, { force: true })
+  const restNotes = resolveNotes(parseScore('1 0 2'), {
+    sampleDir,
+    instrument: INSTRUMENTS['钢琴'],
+    label: '钢琴',
+  })
+  if (restNotes[1].isRest && restNotes[1].file === null && restNotes[0].file && restNotes[2].file) {
+    ok('休止符不占用音源文件（0.mp3 本身是静音）')
+  } else {
+    fail('休止符仍被映射到音源文件')
   }
+
+  // ---- 7.3 真实合成与音频质量 ----
+  // 只断言时长不够：一段长度正确的静音同样能通过，所以统一解码成浮点 PCM 再量峰值。
+  // 峰值必须在浮点域量，volumedetect 会先转成 16 位整数，测不出超过满幅的信号。
+  const SR = 44100
+  const decodeFloat = args => {
+    // ffmpeg 的进度日志走 stderr，冒烟时丢掉，只保留 stdout 的 PCM
+    const buf = execFileSync('ffmpeg', args, { maxBuffer: 1 << 26, stdio: ['ignore', 'pipe', 'ignore'] })
+    const usable = buf.byteLength - (buf.byteLength % 4)
+    return new Float32Array(buf.buffer.slice(buf.byteOffset, buf.byteOffset + usable))
+  }
+  const decodeFile = file => decodeFloat(['-v', 'error', '-i', file, '-ac', '1', '-ar', String(SR), '-f', 'f32le', '-'])
+  const measure = (pcm, fromSec = 0, toSec = Infinity) => {
+    const from = Math.max(0, Math.floor(fromSec * SR))
+    const to = Math.min(pcm.length, Number.isFinite(toSec) ? Math.floor(toSec * SR) : pcm.length)
+    let peak = 0
+    let sum = 0
+    for (let i = from; i < to; i++) {
+      const value = Math.abs(pcm[i])
+      if (value > peak) peak = value
+      sum += pcm[i] * pcm[i]
+    }
+    return { peak, rms: Math.sqrt(sum / Math.max(1, to - from)) }
+  }
+  const dB = value => (value > 0 ? `${(20 * Math.log10(value)).toFixed(1)}dB` : '-inf')
+  const probeDuration = file => {
+    try {
+      return Number(
+        execFileSync('ffprobe', ['-v', 'error', '-show_entries', 'format=duration', '-of', 'csv=p=0', file], {
+          stdio: ['ignore', 'pipe', 'ignore'],
+        })
+          .toString()
+          .trim(),
+      )
+    } catch {
+      return Number.NaN
+    }
+  }
+  const renderPiano = async (score, build = {}) => {
+    const parsed = parseScore(score)
+    const notes = resolveNotes(parsed, { sampleDir, instrument: INSTRUMENTS['钢琴'], label: '钢琴' })
+    const outFile = prepareOutput(tempDir)
+    const started = Date.now()
+    const { size } = await renderScore({ notes, totalMs: parsed.totalMs, outFile, timeout: 30000, ...build })
+    return { parsed, notes, outFile, size, costMs: Date.now() - started }
+  }
+  const audioCase = async (label, fn) => {
+    try {
+      await fn()
+    } catch (err) {
+      fail(`${label} 执行失败：${err.message}`)
+    }
+  }
+
+  // 7.3.0 基本合成：时长对齐谱面
+  await audioCase('基本合成', async () => {
+    const job = await renderPiano('1 2 3')
+    try {
+      const duration = probeDuration(job.outFile)
+      const expected = job.parsed.totalMs / 1000
+      if (job.size > 0 && Math.abs(duration - expected) < 0.05) {
+        ok(`ffmpeg 合成 ${job.size} 字节 / ${duration.toFixed(3)}s（谱面 ${expected.toFixed(3)}s），用时 ${job.costMs}ms`)
+      } else {
+        fail(`合成结果异常：${job.size} 字节 / ${duration}s，谱面 ${expected.toFixed(3)}s`)
+      }
+    } finally {
+      fs.rmSync(job.outFile, { force: true })
+    }
+  })
+
+  // 7.3.1 最快短音确实有声
+  // 钢琴采样起音在 160ms 左右，而 1___|300 每个音只有 25ms；不对齐起音会整段落在静音里
+  await audioCase('最快短音', async () => {
+    const job = await renderPiano(`${'1___ '.repeat(24)}|300`)
+    try {
+      const pcm = decodeFile(job.outFile)
+      const whole = measure(pcm)
+      const first = measure(pcm, 0, job.parsed.notes[0].durMs / 1000)
+      if (whole.peak > 0.05 && first.peak > 0.05) {
+        ok(
+          `最快短音有声：24 个 1___ @300BPM（每音 ${Math.round(job.parsed.notes[0].durMs)}ms）` +
+            `峰值 ${whole.peak.toFixed(3)}（${dB(whole.peak)}），首音窗口 ${first.peak.toFixed(3)}，` +
+            `总长 ${(pcm.length / SR).toFixed(3)}s，用时 ${job.costMs}ms`,
+        )
+      } else {
+        fail(`最快短音无声：整段峰值 ${whole.peak.toFixed(4)}，首音窗口 ${first.peak.toFixed(4)}`)
+      }
+    } finally {
+      fs.rmSync(job.outFile, { force: true })
+    }
+  })
+
+  // 7.3.2 末尾休止完整保留：总长等于谱面时长，且休止区是静音
+  await audioCase('末尾休止', async () => {
+    const job = await renderPiano('1 2 3 0')
+    try {
+      const pcm = decodeFile(job.outFile)
+      const total = job.parsed.totalMs / 1000
+      const restStart = job.parsed.notes.at(-1).delayMs / 1000
+      const lengthSec = pcm.length / SR
+      const body = measure(pcm, 0, restStart)
+      // 休止区起点留 20ms 余量，避开上一个音符的淡出尾巴
+      const tail = measure(pcm, restStart + 0.02)
+      if (Math.abs(lengthSec - total) < 0.05 && tail.peak < 0.005 && body.peak > 0.05) {
+        ok(
+          `末尾休止完整保留：总长 ${lengthSec.toFixed(3)}s（谱面 ${total.toFixed(3)}s），` +
+            `音符区峰值 ${body.peak.toFixed(3)}，休止区峰值 ${tail.peak.toExponential(1)}`,
+        )
+      } else {
+        fail(
+          `末尾休止异常：总长 ${lengthSec.toFixed(3)}s（谱面 ${total.toFixed(3)}s），` +
+            `音符区峰值 ${body.peak.toFixed(4)}，休止区峰值 ${tail.peak.toExponential(2)}`,
+        )
+      }
+    } finally {
+      fs.rmSync(job.outFile, { force: true })
+    }
+  })
+
+  // 7.3.3 密集重复音编码后仍有峰值余量
+  // 编码前在浮点域确认限幅器真的压住了（自动增益会把输出归一回满幅，等于没限幅）
+  await audioCase('密集重复音', async () => {
+    const job = await renderPiano(`${'1 2 3 4 5 6 7 '.repeat(4)}|300`)
+    try {
+      const encoded = measure(decodeFile(job.outFile))
+      const raw = measure(
+        decodeFloat(buildFfmpegArgs({ notes: job.notes, totalMs: job.parsed.totalMs, outFile: '-', rawFloat: true })),
+      )
+      if (encoded.peak > 0.05 && encoded.peak < 0.99 && raw.peak > 0.05 && raw.peak < 0.95) {
+        ok(
+          `密集重复音有峰值余量：编码前 ${raw.peak.toFixed(3)}（${dB(raw.peak)}），` +
+            `编码后 ${encoded.peak.toFixed(3)}（${dB(encoded.peak)}），用时 ${job.costMs}ms`,
+        )
+      } else {
+        fail(`密集重复音峰值异常：编码前 ${raw.peak.toFixed(4)}，编码后 ${encoded.peak.toFixed(4)}`)
+      }
+    } finally {
+      fs.rmSync(job.outFile, { force: true })
+    }
+  })
 
   try {
     await renderScore({
       notes: pianoNotes.slice(0, 1),
+      totalMs: pianoNotes[0].durMs,
       outFile: prepareOutput(tempDir),
       ffmpegPath: 'ffmpeg-not-installed',
     })
