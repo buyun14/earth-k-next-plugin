@@ -29,6 +29,13 @@ features:
     groups: {}
     #   "123456": { enable: false }
 
+  music:
+    # 全局开关（关闭后点歌 / 歌单命令全部不响应，且不会 import 该功能）
+    enable: true
+    # 群维度静态覆盖，键为群号
+    groups: {}
+    #   "123456": { enable: false }
+
 # ------------------------------------------------------------
 # 表情包（meme-generator）
 # ------------------------------------------------------------
@@ -83,3 +90,65 @@ emoticon:
     maxItems: 0
     # #表情搜索 最多返回多少条
     searchLimit: 20
+
+# ------------------------------------------------------------
+# 点歌 / 歌单
+# 命令：#点歌 [网易云|qq] <歌名>、#听<序号>、#播放 <歌名>、
+#       #我的歌单、#新增歌单、#去除歌单、#顺序播放、#下一首、#上一首、#播歌单
+# ------------------------------------------------------------
+music:
+  # 默认音源：netease | qq（#点歌 不带音源名时使用）
+  defaultSource: netease
+  # 允许使用的音源；qq 只能搜索，播放接口已失效
+  sources:
+    - netease
+    - qq
+
+  netease:
+    # 搜索接口。默认走网易官方接口（不需要 cookie，相关性正常）
+    searchApi: "https://music.163.com/api/search/get/web"
+    # 主搜索接口不可用时的备用接口，留空表示不启用。
+    # 第三方 NeteaseCloudMusicApi 实例（?keywords=）实测会把「稻香」搜成无关歌曲，不建议启用
+    searchFallbackApi: ""
+    # 播放地址接口（网易官方，必须带 MUSIC_U cookie）
+    playApi: "https://music.163.com/api/song/enhance/player/url/v1"
+    # 单次搜索返回条数（#点歌 列表长度以此为准）
+    limit: 10
+    # 单次请求超时（毫秒）
+    timeout: 15000
+    # 网易云 MUSIC_U cookie，留空时只能搜索、不能播放。
+    # 不要写在这里：用环境变量 EKN_MUSIC_NETEASE_COOKIE，
+    # 或主人发送 #填写网易ck <cookie>（只存 Redis，不落配置文件）
+    cookie: ""
+
+  qq:
+    # 搜索接口（仅搜索，播放地址接口固定返回 Cookie 失效）
+    searchApi: "http://datukuai.top:1450/djs/API/QQ_Music/api.php"
+    limit: 10
+    timeout: 15000
+
+  search:
+    # 搜索结果会话保留时长（秒），#听<序号> 在此期间有效
+    sessionTtl: 600
+
+  play:
+    # 直接播放（#播放 / 歌单）时最多尝试几首候选，遇到无版权 / 会员歌曲自动换下一首
+    candidates: 3
+
+  send:
+    # 语音体积上限（字节），超出时改为只发链接；0 = 不限制
+    maxBytes: 20971520
+    # 播放时是否附带歌曲名与链接
+    withInfo: true
+
+  list:
+    # #点歌 结果列表条数
+    pageSize: 10
+    # #我的歌单 最多显示条数（歌单本身上限 100 首）
+    playlistPageSize: 20
+
+  limit:
+    # 同一用户两次搜索 / 播放的最小间隔（秒），0 关闭
+    userCooldown: 3
+    # 同时进行的搜索 / 播放上限，超出时回复「正在处理上一首」
+    maxConcurrent: 2
